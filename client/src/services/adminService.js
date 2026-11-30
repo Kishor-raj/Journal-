@@ -143,3 +143,13 @@ export function updateArticleType(id, data) {
 export function deleteArticleType(id) {
   return apiClient.delete(`/admin/article-types/${id}`)
 }
+
+// ─── Automated Crossref Settings ─────────────────────────────────────────────
+
+export function getCrossrefSettings() {
+  return apiClient.get('/admin/crossref-settings')
+}
+
+export function updateCrossrefSettings(data) {
+  return apiClient.patch('/admin/crossref-settings', data)
+}

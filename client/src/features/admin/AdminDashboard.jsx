@@ -4,6 +4,7 @@ import { getUsers, getAuditLogs, getSecurityLogs } from '../../services/adminSer
 import Button from '../../shared/components/Button'
 import PageHeader from '../../shared/components/PageHeader'
 import StatCard from '../../shared/components/StatCard'
+import CrossrefSettingsCard from './CrossrefSettingsCard'
 
 const styles = {
   page: {
@@ -93,6 +94,8 @@ export default function AdminDashboard() {
         <StatCard label="Handling Editors" value={loading ? '—' : stats.totalEditors} accent="green" />
         <StatCard label="Deleted Users" value={loading ? '—' : stats.totalDeleted} accent="red" />
       </div>
+
+      <CrossrefSettingsCard style={{ marginBottom: '28px' }} />
 
       <div style={styles.cardsGrid}>
         <div style={styles.actionCard}>

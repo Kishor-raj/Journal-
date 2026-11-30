@@ -1,5 +1,6 @@
 import crypto from 'crypto'
 import pool from '../../config/db.js'
+import { env } from '../../config/env.js'
 import { AppError } from '../../shared/errors/AppError.js'
 import { isConflicted } from '../../shared/utils/conflictCheck.js'
 import { enqueueNotification } from '../notification/notification.service.js'
@@ -12,10 +13,12 @@ import {
 } from '../publications/publication.service.js'
 import {
   allocateDoiForPublication,
+  buildArticleLandingUrl,
   buildCanonicalDoiUrl,
   getDoiDetailsForManuscript,
 } from '../publications/doi.service.js'
 import { retryCrossrefDeposit } from '../publications/crossref.worker.js'
+import { isAutomatedCrossrefEnabled } from '../publications/crossref-config.service.js'
 import {
   generatePublishedManuscriptPdf,
   reprocessPublishedManuscript,
@@ -1427,11 +1430,37 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
       [manuscriptId, previousStatus, newStatus, editorId]
     )
 
-    const doiAlloc = await allocateDoiForPublication(client, manuscriptId)
-    const timestamp = Date.now()
-    const cleanStem = (doiAlloc.doiSuffix || '').replace(/[^a-zA-Z0-9_]/g, '')
-    const batchId = `crossref_${cleanStem}_${timestamp}`
-    const depositFilename = `${batchId}.xml`
+    const crossrefEnabled = await isAutomatedCrossrefEnabled(client)
+
+    let doiAlloc = null
+    let batchId = null
+    let depositFilename = null
+
+    if (crossrefEnabled) {
+      doiAlloc = await allocateDoiForPublication(client, manuscriptId)
+      const timestamp = Date.now()
+      const cleanStem = (doiAlloc.doiSuffix || '').replace(/[^a-zA-Z0-9_]/g, '')
+      batchId = `crossref_${cleanStem}_${timestamp}`
+      depositFilename = `${batchId}.xml`
+    } else {
+      const existingPubRes = await client.query(
+        `SELECT doi, doi_suffix, doi_status, doi_environment, doi_batch_id, doi_deposit_filename, article_url
+         FROM publications
+         WHERE manuscript_id = $1
+         FOR UPDATE`,
+        [manuscriptId]
+      )
+      const existingPub = existingPubRes.rows[0]
+      doiAlloc = {
+        doi: existingPub?.doi || null,
+        doiSuffix: existingPub?.doi_suffix || null,
+        doiStatus: existingPub?.doi ? (existingPub.doi_status || 'reserved') : 'not_assigned',
+        doiEnvironment: existingPub?.doi_environment || env.CROSSREF_ENV || 'test',
+        articleUrl: existingPub?.article_url || buildArticleLandingUrl(manuscriptId),
+      }
+      batchId = existingPub?.doi_batch_id || null
+      depositFilename = existingPub?.doi_deposit_filename || null
+    }
 
     const publication = await createPublicationRow(client, {
       manuscriptId,
@@ -1448,20 +1477,22 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
       articleUrl: doiAlloc.articleUrl,
     })
 
-    await client.query(
-      `INSERT INTO crossref_deposit_jobs
-         (manuscript_id, publication_id, doi, doi_suffix, environment, batch_id, deposit_filename, status, next_attempt_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', now())`,
-      [
-        manuscriptId,
-        publication.id,
-        doiAlloc.doi,
-        doiAlloc.doiSuffix,
-        doiAlloc.doiEnvironment,
-        batchId,
-        depositFilename,
-      ]
-    )
+    if (crossrefEnabled) {
+      await client.query(
+        `INSERT INTO crossref_deposit_jobs
+           (manuscript_id, publication_id, doi, doi_suffix, environment, batch_id, deposit_filename, status, next_attempt_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', now())`,
+        [
+          manuscriptId,
+          publication.id,
+          doiAlloc.doi,
+          doiAlloc.doiSuffix,
+          doiAlloc.doiEnvironment,
+          batchId,
+          depositFilename,
+        ]
+      )
+    }
 
     const { certificates } = await createCertificateRows(client, {
       manuscriptId,
@@ -1482,6 +1513,7 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
           doi: doiAlloc.doi,
           doi_suffix: doiAlloc.doiSuffix,
           doi_status: doiAlloc.doiStatus,
+          automated_crossref_enabled: crossrefEnabled,
           certificates_created: certificates.length,
         }),
       ]
@@ -1496,6 +1528,7 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
         JSON.stringify({
           publication_id: publication.id,
           doi: doiAlloc.doi,
+          automated_crossref_enabled: crossrefEnabled,
           certificates_created: certificates.length,
         }),
       ]
@@ -1511,6 +1544,7 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
           doi: doiAlloc.doi,
           doi_suffix: doiAlloc.doiSuffix,
           doi_status: doiAlloc.doiStatus,
+          automated_crossref_enabled: crossrefEnabled,
           batch_id: batchId,
           certificates_created: certificates.length,
           volume: metadata.volume,
@@ -1551,6 +1585,7 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
       doi_suffix: doiAlloc.doiSuffix,
       doi_status: doiAlloc.doiStatus,
       doi_environment: doiAlloc.doiEnvironment,
+      automated_crossref_enabled: crossrefEnabled,
       article_url: doiAlloc.articleUrl,
       certificates_created: certificates.length,
       certificates_generated,

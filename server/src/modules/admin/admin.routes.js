@@ -3,6 +3,10 @@ import { authenticate } from '../../middleware/authenticate.js'
 import { requireRole } from '../../middleware/authorize.js'
 import pool from '../../config/db.js'
 import { generateUsersCsv, getExportFilename } from './admin.csv.js'
+import {
+  getAutomatedCrossrefSettings,
+  setAutomatedCrossrefEnabled,
+} from '../publications/crossref-config.service.js'
 
 const router = Router()
 
@@ -388,6 +392,27 @@ router.delete('/article-types/:id', authenticate, requireRole('admin'), async (r
   const result = await pool.query('DELETE FROM article_types WHERE id = $1 RETURNING id', [req.params.id])
   if (result.rows.length === 0) return res.status(404).json({ error: 'Article type not found' })
   res.status(204).end()
+})
+
+// ─── Automated Crossref Settings ─────────────────────────────────────────────
+
+router.get('/crossref-settings', authenticate, requireRole('admin'), async (_req, res) => {
+  const settings = await getAutomatedCrossrefSettings()
+  res.json(settings)
+})
+
+router.patch('/crossref-settings', authenticate, requireRole('admin'), async (req, res) => {
+  const { automated_crossref_enabled } = req.body || {}
+  if (typeof automated_crossref_enabled !== 'boolean') {
+    return res.status(400).json({ error: 'automated_crossref_enabled must be a boolean (true or false)' })
+  }
+
+  const updated = await setAutomatedCrossrefEnabled(automated_crossref_enabled, req.user.uid, {
+    ip: req.ip,
+    userAgent: req.get('user-agent'),
+  })
+
+  res.json(updated)
 })
 
 export default router

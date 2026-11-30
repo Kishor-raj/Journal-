@@ -4,6 +4,7 @@ import pool from '../../config/db.js'
 import { authenticate } from '../../middleware/authenticate.js'
 import { requireRole } from '../../middleware/authorize.js'
 import * as editorialService from './editorial.service.js'
+import { isAutomatedCrossrefEnabled } from '../publications/crossref-config.service.js'
 
 const router = Router()
 
@@ -134,7 +135,11 @@ router.get('/latest-publication-meta', authenticate, requireRole('editor'), asyn
     ORDER BY published_at DESC
     LIMIT 1
   `)
-  res.json(rows[0] || { volume: 1, issue: 1, publication_year: new Date().getFullYear() })
+  const automated_crossref_enabled = await isAutomatedCrossrefEnabled()
+  res.json({
+    ...(rows[0] || { volume: 1, issue: 1, publication_year: new Date().getFullYear() }),
+    automated_crossref_enabled,
+  })
 })
 
 export default router
