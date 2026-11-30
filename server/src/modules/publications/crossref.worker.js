@@ -9,6 +9,7 @@ import {
 } from './crossref.service.js'
 import { buildArticleLandingUrl } from './doi.service.js'
 import { generatePublishedManuscriptPdf } from './published-manuscript.service.js'
+import { isAutomatedCrossrefEnabled } from './crossref-config.service.js'
 
 const BACKOFF_INTERVALS_MS = [60_000, 120_000, 300_000, 600_000, 1_800_000]
 
@@ -80,6 +81,10 @@ async function loadDepositContext(clientOrPool, manuscriptId) {
  * Processes queued Crossref deposit jobs using safe row locking (SKIP LOCKED).
  */
 export async function processQueuedCrossrefJobs(limit = 5) {
+  if (!(await isAutomatedCrossrefEnabled())) {
+    return { skipped: true, reason: 'automated_crossref_disabled', total: 0, results: [] }
+  }
+
   const client = await pool.connect()
   const results = []
 
@@ -136,6 +141,20 @@ export async function processQueuedCrossrefJobs(limit = 5) {
 
     for (const job of claimedJobsRes.rows) {
       try {
+        // Re-check runtime toggle before building/submitting in case admin turned it off mid-tick
+        if (!(await isAutomatedCrossrefEnabled())) {
+          await pool.query(
+            `UPDATE crossref_deposit_jobs
+             SET status = 'queued',
+                 next_attempt_at = now(),
+                 updated_at = now()
+             WHERE id = $1 AND status = 'submitting'`,
+            [job.id]
+          )
+          results.push({ job_id: job.id, status: 'paused_by_admin' })
+          continue
+        }
+
         const { manuscript, publication, journal, authors } = await loadDepositContext(pool, job.manuscript_id)
         let articleLandingUrl = publication.article_url || buildArticleLandingUrl(job.manuscript_id)
 
@@ -161,6 +180,20 @@ export async function processQueuedCrossrefJobs(limit = 5) {
           doi: job.doi,
           articleLandingUrl,
         })
+
+        // Final guard right before external HTTP submission
+        if (!(await isAutomatedCrossrefEnabled())) {
+          await pool.query(
+            `UPDATE crossref_deposit_jobs
+             SET status = 'queued',
+                 next_attempt_at = now(),
+                 updated_at = now()
+             WHERE id = $1 AND status = 'submitting'`,
+            [job.id]
+          )
+          results.push({ job_id: job.id, status: 'paused_by_admin' })
+          continue
+        }
 
         const submitRes = await submitCrossrefDeposit({
           xmlContent,
@@ -266,6 +299,10 @@ export async function processQueuedCrossrefJobs(limit = 5) {
  * Checks final Crossref submission logs for pending deposits.
  */
 export async function processPendingCrossrefVerifications(limit = 5) {
+  if (!(await isAutomatedCrossrefEnabled())) {
+    return { skipped: true, reason: 'automated_crossref_disabled', total: 0, results: [] }
+  }
+
   const client = await pool.connect()
   const results = []
 
@@ -287,6 +324,10 @@ export async function processPendingCrossrefVerifications(limit = 5) {
 
     for (const job of jobsRes.rows) {
       try {
+        if (!(await isAutomatedCrossrefEnabled())) {
+          break
+        }
+
         const logFetch = await fetchCrossrefSubmissionLog({
           depositFilename: job.deposit_filename,
           environment: job.environment,
@@ -433,6 +474,15 @@ export async function runCrossrefWorkerOnce() {
        AND last_attempt_at < now() - INTERVAL '15 minutes'`
   )
 
+  if (!(await isAutomatedCrossrefEnabled())) {
+    return {
+      skipped: true,
+      reason: 'automated_crossref_disabled',
+      queued: { total: 0, results: [] },
+      verifications: { total: 0, results: [] },
+    }
+  }
+
   const queued = await processQueuedCrossrefJobs(5)
   const verifications = await processPendingCrossrefVerifications(5)
   return { queued, verifications }
@@ -446,6 +496,14 @@ export async function retryCrossrefDeposit(manuscriptId, editorId) {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+
+    const crossrefEnabled = await isAutomatedCrossrefEnabled(client)
+    if (!crossrefEnabled) {
+      throw new AppError(
+        'Automated Crossref registration is currently turned off by the administrator.',
+        409
+      )
+    }
 
     const pubRes = await client.query(
       `SELECT * FROM publications WHERE manuscript_id = $1 FOR UPDATE`,

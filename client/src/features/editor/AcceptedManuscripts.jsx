@@ -422,6 +422,7 @@ export default function AcceptedManuscripts() {
   const [retryingDoiId, setRetryingDoiId] = useState(null)
   const [publishTarget, setPublishTarget] = useState(null)
   const [publishForm, setPublishForm] = useState({ volume: '', issue: '' })
+  const [crossrefEnabledForPublish, setCrossrefEnabledForPublish] = useState(true)
   const [successMessage, setSuccessMessage] = useState('')
   const [filter, setFilter] = useState('all') // 'all' | 'accepted' | 'published'
 
@@ -486,8 +487,10 @@ export default function AcceptedManuscripts() {
     try {
       const meta = await getLatestPublicationMeta()
       setPublishForm({ volume: String(meta.volume || 1), issue: String(meta.issue || 1) })
+      setCrossrefEnabledForPublish(meta.automated_crossref_enabled !== false)
     } catch {
       setPublishForm({ volume: '1', issue: '1' })
+      setCrossrefEnabledForPublish(true)
     }
     setPublishTarget(id)
   }
@@ -694,7 +697,15 @@ export default function AcceptedManuscripts() {
               lineHeight: 1.5,
             }}>
               <i className="fas fa-fingerprint" style={{ color: '#C4A24C', marginRight: '6px' }} />
-              <strong>Automated DOI:</strong> Unique suffix (e.g. <code>IJIDCR_00001</code>) and Crossref registration are allocated automatically.
+              {crossrefEnabledForPublish ? (
+                <>
+                  <strong>Automated DOI:</strong> Unique suffix (e.g. <code>IJIDCR_00001</code>) and Crossref registration are allocated automatically.
+                </>
+              ) : (
+                <>
+                  <strong>Automated Crossref is OFF:</strong> Turned off by the administrator. Publishing will create the official record, PDF, and certificates without Crossref DOI allocation or deposit.
+                </>
+              )}
             </div>
 
             <p style={{ color: 'var(--color-text-muted)', fontSize: 'var(--text-xs)', margin: '0 0 18px', lineHeight: 1.5 }}>

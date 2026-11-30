@@ -10,7 +10,7 @@ const JOURNAL_INFO = {
   issue: 'Issue 1',
   year: '2026',
   frequency: 'Quarterly',
-  issnOnline: '2654-6725',
+  issnOnline: 'XXXX-XXXX',
   issnPrint: 'To be Assigned',
   doiPrefix: '10.68968',
   status: 'Published · Open Access',

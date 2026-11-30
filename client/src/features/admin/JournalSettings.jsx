@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import PageHeader from '../../shared/components/PageHeader'
 import Button from '../../shared/components/Button'
+import CrossrefSettingsCard from './CrossrefSettingsCard'
 import {
   getAdminCategories,
   createCategory,
@@ -678,6 +679,7 @@ function ArticleTypesTab() {
 const TABS = [
   { key: 'categories', label: '📂 Subject Categories' },
   { key: 'article-types', label: '📄 Article Types' },
+  { key: 'crossref', label: '🔗 Automated Crossref' },
 ]
 
 export default function JournalSettings() {
@@ -687,7 +689,7 @@ export default function JournalSettings() {
     <div style={styles.page}>
       <PageHeader
         title="Journal Settings"
-        subtitle="Manage the dropdown options authors see in the submission form. Changes apply to the author portal immediately."
+        subtitle="Manage submission dropdown options and platform publishing integrations. Changes apply immediately."
       />
 
       <div style={styles.tabs}>
@@ -704,6 +706,7 @@ export default function JournalSettings() {
 
       {activeTab === 'categories' && <CategoriesTab />}
       {activeTab === 'article-types' && <ArticleTypesTab />}
+      {activeTab === 'crossref' && <CrossrefSettingsCard />}
     </div>
   )
 }
