@@ -43,6 +43,8 @@ export async function getPublishedArticles() {
       p.volume,
       p.issue,
       p.publication_year,
+      p.published_month_from,
+      p.published_month_to,
       CASE
         WHEN p.doi_status = 'registered' AND p.doi_environment = 'production' THEN p.doi
         ELSE NULL
@@ -82,7 +84,7 @@ export async function getPublishedArticles() {
     LEFT JOIN users u ON u.id = ma.user_id
     LEFT JOIN publications p ON p.manuscript_id = m.id
     WHERE m.current_status = 'published'
-    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.doi, p.doi_status, p.doi_environment, p.article_url
+    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url
     ORDER BY COALESCE(p.published_at, m.updated_at) DESC
   `)
 
@@ -116,6 +118,8 @@ export async function getPublishedArticleById(id) {
       p.volume,
       p.issue,
       p.publication_year,
+      p.published_month_from,
+      p.published_month_to,
       CASE
         WHEN p.doi_status = 'registered' AND p.doi_environment = 'production' THEN p.doi
         ELSE NULL
@@ -155,7 +159,7 @@ export async function getPublishedArticleById(id) {
     LEFT JOIN users u ON u.id = ma.user_id
     LEFT JOIN publications p ON p.manuscript_id = m.id
     WHERE m.id = $1 AND m.current_status = 'published'
-    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.doi, p.doi_status, p.doi_environment, p.article_url
+    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url
   `, [id])
 
   if (!rows.length) return null
@@ -189,6 +193,8 @@ export async function getFeaturedArticles(limit = 6) {
       p.volume,
       p.issue,
       p.publication_year,
+      p.published_month_from,
+      p.published_month_to,
       CASE
         WHEN p.doi_status = 'registered' AND p.doi_environment = 'production' THEN p.doi
         ELSE NULL
@@ -228,7 +234,7 @@ export async function getFeaturedArticles(limit = 6) {
     LEFT JOIN users u ON u.id = ma.user_id
     LEFT JOIN publications p ON p.manuscript_id = m.id
     WHERE m.current_status = 'published'
-    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.doi, p.doi_status, p.doi_environment, p.article_url
+    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url
     ORDER BY COALESCE(p.published_at, m.updated_at) DESC
     LIMIT $1
   `, [limit])

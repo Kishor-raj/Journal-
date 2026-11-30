@@ -35,7 +35,7 @@ async function start() {
       draftReminder: {
         enabled: process.env.DRAFT_REMINDER_ENABLED !== 'false',
         intervalMs: parseInt(process.env.DRAFT_REMINDER_INTERVAL_MS, 10) || 6 * 60 * 60 * 1000,
-        reminderAfterDays: parseInt(process.env.DRAFT_REMINDER_AFTER_DAYS, 10) || 3,
+        reminderAfterDays: parseInt(process.env.DRAFT_REMINDER_AFTER_DAYS, 10) || 7,
         cooldownDays: parseInt(process.env.DRAFT_REMINDER_COOLDOWN_DAYS, 10) || 7,
       },
       webhookEvent: {

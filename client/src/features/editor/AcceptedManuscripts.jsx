@@ -9,6 +9,7 @@ import {
   retryDoiRegistration,
 } from '../../services/editorialService'
 import { formatDate } from '../../shared/utils/formatDate'
+import { PUBLICATION_MONTHS, getCurrentMonthName } from '../../shared/utils/publicationMonths'
 
 const styles = {
   page: {
@@ -421,7 +422,10 @@ export default function AcceptedManuscripts() {
   const [reprocessingId, setReprocessingId] = useState(null)
   const [retryingDoiId, setRetryingDoiId] = useState(null)
   const [publishTarget, setPublishTarget] = useState(null)
-  const [publishForm, setPublishForm] = useState({ volume: '', issue: '' })
+  const [publishForm, setPublishForm] = useState(() => {
+    const currentMonth = getCurrentMonthName()
+    return { volume: '', issue: '', published_month_from: currentMonth, published_month_to: currentMonth }
+  })
   const [crossrefEnabledForPublish, setCrossrefEnabledForPublish] = useState(true)
   const [successMessage, setSuccessMessage] = useState('')
   const [filter, setFilter] = useState('all') // 'all' | 'accepted' | 'published'
@@ -484,12 +488,23 @@ export default function AcceptedManuscripts() {
   }
 
   const handlePublish = async (id) => {
+    const currentMonth = getCurrentMonthName()
     try {
       const meta = await getLatestPublicationMeta()
-      setPublishForm({ volume: String(meta.volume || 1), issue: String(meta.issue || 1) })
+      setPublishForm({
+        volume: String(meta.volume || 1),
+        issue: String(meta.issue || 1),
+        published_month_from: currentMonth,
+        published_month_to: currentMonth,
+      })
       setCrossrefEnabledForPublish(meta.automated_crossref_enabled !== false)
     } catch {
-      setPublishForm({ volume: '1', issue: '1' })
+      setPublishForm({
+        volume: '1',
+        issue: '1',
+        published_month_from: currentMonth,
+        published_month_to: currentMonth,
+      })
       setCrossrefEnabledForPublish(true)
     }
     setPublishTarget(id)
@@ -502,6 +517,8 @@ export default function AcceptedManuscripts() {
       const result = await publishManuscript(publishTarget, {
         volume: publishForm.volume,
         issue: publishForm.issue,
+        published_month_from: publishForm.published_month_from,
+        published_month_to: publishForm.published_month_to,
       })
       const doiNote = result?.doi
         ? ` DOI allocated: ${result.doi} (${result.doi_status || 'reserved'}).`
@@ -683,6 +700,33 @@ export default function AcceptedManuscripts() {
                   placeholder="e.g. 1"
                   style={styles.modalInput}
                 />
+              </label>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '14px' }}>
+              <label style={styles.metaItem}>
+                <span style={styles.metaLabel}>Published Month (From)</span>
+                <select
+                  value={publishForm.published_month_from}
+                  onChange={(e) => setPublishForm({ ...publishForm, published_month_from: e.target.value })}
+                  style={styles.modalInput}
+                >
+                  {PUBLICATION_MONTHS.map((month) => (
+                    <option key={month} value={month}>{month}</option>
+                  ))}
+                </select>
+              </label>
+              <label style={styles.metaItem}>
+                <span style={styles.metaLabel}>Published Month (To)</span>
+                <select
+                  value={publishForm.published_month_to}
+                  onChange={(e) => setPublishForm({ ...publishForm, published_month_to: e.target.value })}
+                  style={styles.modalInput}
+                >
+                  {PUBLICATION_MONTHS.map((month) => (
+                    <option key={month} value={month}>{month}</option>
+                  ))}
+                </select>
               </label>
             </div>
 

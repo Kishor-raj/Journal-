@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { buildCertificateNumber, validatePublicationMetadata, resolveCertificateAuthorName } from './publication.service.js'
+import {
+  buildCertificateNumber,
+  validatePublicationMetadata,
+  resolveCertificateAuthorName,
+  getCurrentMonthName,
+} from './publication.service.js'
 
 describe('buildCertificateNumber', () => {
   it('builds AIRP-YY-ARTICLE_NO reusing the manuscript submission number', () => {
@@ -51,6 +56,28 @@ describe('validatePublicationMetadata', () => {
     expect(() => validatePublicationMetadata({ volume: 1.5 })).toThrow(/Volume/)
     expect(() => validatePublicationMetadata({ issue: 0 })).toThrow(/Issue/)
     expect(() => validatePublicationMetadata({ issue: 'abc' })).toThrow(/Issue/)
+  })
+
+  it('defaults published_month_from and published_month_to to the current month', () => {
+    const expectedMonth = getCurrentMonthName()
+    const metadata = validatePublicationMetadata({})
+    expect(metadata.publishedMonthFrom).toBe(expectedMonth)
+    expect(metadata.publishedMonthTo).toBe(expectedMonth)
+  })
+
+  it('normalizes valid month range names and rejects invalid months', () => {
+    const metadata = validatePublicationMetadata({
+      volume: 1,
+      issue: 1,
+      published_month_from: ' september ',
+      published_month_to: 'DECEMBER',
+    })
+    expect(metadata.publishedMonthFrom).toBe('September')
+    expect(metadata.publishedMonthTo).toBe('December')
+
+    expect(() =>
+      validatePublicationMetadata({ published_month_from: 'NotAMonth' })
+    ).toThrow(/Invalid month/i)
   })
 })
 

@@ -99,6 +99,18 @@ router.post('/:id/approve', async (req, res) => {
   res.json(result)
 })
 
+// PATCH /api/admin/editorial-applications/:id/role - Change role/section for an accepted editorial board member
+router.patch('/:id/role', async (req, res) => {
+  const result = await editorialBoardService.updateAcceptedApplicationRole(
+    req.params.id,
+    req.body,
+    req.user.uid,
+    req.ip,
+    req.headers['user-agent']
+  )
+  res.json(result)
+})
+
 // POST /api/admin/editorial-applications/:id/reject - Reject application
 router.post('/:id/reject', async (req, res) => {
   const result = await editorialBoardService.rejectApplication(

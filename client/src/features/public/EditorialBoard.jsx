@@ -334,21 +334,22 @@ export default function EditorialBoard() {
 
   // Partition dynamic members or fallback to hardcoded defaults per category:
   // If actual dynamic data exists for a category, display ONLY the actual data and remove dummy data.
-  const dynamicEditorInChief = dynamicMembers.find(m => m.role_title === 'Editor-in-Chief' || m.appointment_position === 'Editor-in-Chief')
-  const editorInChief = dynamicEditorInChief || DEFAULT_EDITOR_IN_CHIEF
+  const getMemberRole = (m) => m.role_title || m.appointment_position || 'Editorial Board Member'
 
-  const leadershipMembers = dynamicMembers.filter(m => m.role_title === 'Editorial Leadership' || m.appointment_position === 'Editorial Leadership')
+  const editorInChiefMembers = dynamicMembers.filter(m => getMemberRole(m) === 'Editor-in-Chief')
+  const activeEditorsInChief = editorInChiefMembers.length > 0 ? editorInChiefMembers : [DEFAULT_EDITOR_IN_CHIEF]
+
+  const leadershipMembers = dynamicMembers.filter(m => getMemberRole(m) === 'Editorial Leadership')
   const activeLeadership = leadershipMembers.length > 0 ? leadershipMembers : DEFAULT_LEADERSHIP
 
-  const nationalMembers = dynamicMembers.filter(m => m.role_title === 'National Editorial Board' || m.appointment_position === 'National Editorial Board')
+  const nationalMembers = dynamicMembers.filter(m => getMemberRole(m) === 'National Editorial Board')
   const activeNational = nationalMembers.length > 0 ? nationalMembers : DEFAULT_NATIONAL_BOARD
 
-  const internationalMembers = dynamicMembers.filter(m => m.role_title === 'International Editorial Board' || m.appointment_position === 'International Editorial Board')
+  const internationalMembers = dynamicMembers.filter(m => getMemberRole(m) === 'International Editorial Board')
   const activeInternational = internationalMembers.length > 0 ? internationalMembers : DEFAULT_INTERNATIONAL_BOARD
 
   const boardMembers = dynamicMembers.filter(m =>
-    !['Editor-in-Chief', 'Editorial Leadership', 'National Editorial Board', 'International Editorial Board'].includes(m.role_title) &&
-    !['Editor-in-Chief', 'Editorial Leadership', 'National Editorial Board', 'International Editorial Board'].includes(m.appointment_position)
+    !['Editor-in-Chief', 'Editorial Leadership', 'National Editorial Board', 'International Editorial Board'].includes(getMemberRole(m))
   )
   const activeBoardMembers = boardMembers.length > 0 ? boardMembers : DEFAULT_EDITORIAL_BOARD_MEMBERS
 
@@ -395,70 +396,108 @@ export default function EditorialBoard() {
           </h2>
           <div style={{ width: '56px', height: '2px', background: '#C4A24C', marginBottom: '24px' }} />
 
-          <div style={{
-            background: '#FFFFFF',
-            border: '1px solid #E6E1D6',
-            borderTop: '3px solid #C4A24C',
-            padding: 'clamp(28px, 4vw, 40px)',
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
-            gap: '28px 36px',
-            boxShadow: '0 2px 10px rgba(11,27,58,0.04)',
-          }}>
-            <div style={{
-              aspectRatio: '1',
-              maxWidth: '160px',
-              backgroundImage: 'repeating-linear-gradient(135deg, rgba(11,27,58,0.07) 0 2px, transparent 2px 9px)',
-              border: '1px solid #E6E1D6',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontFamily: 'ui-monospace, Menlo, monospace',
-              fontSize: '11px',
-              letterSpacing: '0.08em',
-              color: '#6B7288',
-              textAlign: 'center',
-              padding: '12px',
-            }}>
-              {editorInChief.profile_image_url ? (
-                <img src={editorInChief.profile_image_url} alt={editorInChief.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-              ) : (
-                'EDITOR-IN-CHIEF'
-              )}
-            </div>
-            <div>
-              <div style={{ fontFamily: 'Jost, sans-serif', fontSize: '11px', letterSpacing: '0.18em', textTransform: 'uppercase', color: '#9A7B23', marginBottom: '8px' }}>
-                {editorInChief.role_title || editorInChief.role}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+            {activeEditorsInChief.map((chief) => (
+              <div
+                key={chief.id || chief.name}
+                style={{
+                  background: '#FFFFFF',
+                  border: '1px solid #E6E1D6',
+                  borderTop: '3px solid #C4A24C',
+                  padding: 'clamp(28px, 4vw, 40px)',
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
+                  gap: '28px 36px',
+                  boxShadow: '0 2px 10px rgba(11,27,58,0.04)',
+                }}
+              >
+                <div style={{
+                  aspectRatio: '1',
+                  maxWidth: '160px',
+                  backgroundImage: 'repeating-linear-gradient(135deg, rgba(11,27,58,0.07) 0 2px, transparent 2px 9px)',
+                  border: '1px solid #E6E1D6',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontFamily: 'ui-monospace, Menlo, monospace',
+                  fontSize: '11px',
+                  letterSpacing: '0.08em',
+                  color: '#6B7288',
+                  textAlign: 'center',
+                  padding: '12px',
+                }}>
+                  {chief.profile_image_url ? (
+                    <img src={chief.profile_image_url} alt={chief.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  ) : (
+                    'EDITOR-IN-CHIEF'
+                  )}
+                </div>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                    <span style={{ fontFamily: 'Jost, sans-serif', fontSize: '11px', letterSpacing: '0.18em', textTransform: 'uppercase', color: '#9A7B23' }}>
+                      {chief.role_title || chief.role}
+                    </span>
+                    {chief.editorial_section && (
+                      <span style={{ fontFamily: 'Jost, sans-serif', fontSize: '11px', letterSpacing: '0.12em', textTransform: 'uppercase', color: '#6A728A' }}>
+                        · {chief.editorial_section}
+                      </span>
+                    )}
+                    {chief.reviewer_id && (
+                      <span style={{
+                        background: '#0B1B3A',
+                        color: '#C4A24C',
+                        border: '1px solid rgba(196,162,76,0.6)',
+                        borderRadius: '999px',
+                        padding: '1px 7px',
+                        fontSize: '10.5px',
+                        fontWeight: 700,
+                        letterSpacing: '0.04em',
+                      }}>
+                        {chief.reviewer_id}
+                      </span>
+                    )}
+                  </div>
+                  <h3 style={{ fontFamily: "'Cormorant Garamond', serif", fontWeight: 600, fontSize: 'clamp(24px, 3vw, 32px)', color: '#0B1B3A', margin: '0 0 10px' }}>
+                    {formatMemberName(chief.name, chief.academic_title)}
+                  </h3>
+                  <p style={{ fontSize: '15.5px', lineHeight: 1.7, color: '#3A4157', margin: '0 0 18px' }}>
+                    {chief.affiliation || [chief.designation, chief.department, chief.institution, chief.country].filter(Boolean).join(', ')}
+                  </p>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', fontSize: '13px' }}>
+                    {chief.instEmail && (
+                      <a href={`mailto:${chief.instEmail}`} style={{ color: '#0B1B3A', textDecoration: 'none', background: '#F4F5F8', padding: '6px 12px', borderRadius: '3px' }}>
+                        ✉️ {chief.instEmail}
+                      </a>
+                    )}
+                    {chief.personalEmail && (
+                      <a href={`mailto:${chief.personalEmail}`} style={{ color: '#0B1B3A', textDecoration: 'none', background: '#F4F5F8', padding: '6px 12px', borderRadius: '3px' }}>
+                        ✉️ {chief.personalEmail}
+                      </a>
+                    )}
+                    {chief.orcid && (
+                      <a href={chief.orcid.startsWith('http') ? chief.orcid : `https://orcid.org/${chief.orcid}`} target="_blank" rel="noopener noreferrer" style={{ color: '#5B8A00', fontWeight: 600, textDecoration: 'none', background: '#F4F8EC', padding: '6px 12px', borderRadius: '3px' }}>
+                        ORCID ↗
+                      </a>
+                    )}
+                    {(chief.googleScholar || chief.google_scholar) && (
+                      <a href={chief.googleScholar || chief.google_scholar} target="_blank" rel="noopener noreferrer" style={{ color: '#1A73E8', fontWeight: 500, textDecoration: 'none', background: '#ECF3FD', padding: '6px 12px', borderRadius: '3px' }}>
+                        Google Scholar ↗
+                      </a>
+                    )}
+                    {chief.scopus && (
+                      <a href={chief.scopus.startsWith('http') ? chief.scopus : `https://www.scopus.com/authid/detail.uri?authorId=${chief.scopus}`} target="_blank" rel="noopener noreferrer" style={{ color: '#E65100', fontWeight: 500, textDecoration: 'none', background: '#FFF3E0', padding: '6px 12px', borderRadius: '3px' }}>
+                        Scopus ↗
+                      </a>
+                    )}
+                    {(chief.profileLink || chief.profile_link) && (
+                      <a href={chief.profileLink || chief.profile_link} target="_blank" rel="noopener noreferrer" style={{ color: '#0B1B3A', fontWeight: 500, textDecoration: 'none', background: '#EAECEF', padding: '6px 12px', borderRadius: '3px' }}>
+                        Profile ↗
+                      </a>
+                    )}
+                  </div>
+                </div>
               </div>
-              <h3 style={{ fontFamily: "'Cormorant Garamond', serif", fontWeight: 600, fontSize: 'clamp(24px, 3vw, 32px)', color: '#0B1B3A', margin: '0 0 10px' }}>
-                {formatMemberName(editorInChief.name, editorInChief.academic_title)}
-              </h3>
-              <p style={{ fontSize: '15.5px', lineHeight: 1.7, color: '#3A4157', margin: '0 0 18px' }}>
-                {editorInChief.affiliation || [editorInChief.designation, editorInChief.department, editorInChief.institution, editorInChief.country].filter(Boolean).join(', ')}
-              </p>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', fontSize: '13px' }}>
-                {editorInChief.instEmail && (
-                  <a href={`mailto:${editorInChief.instEmail}`} style={{ color: '#0B1B3A', textDecoration: 'none', background: '#F4F5F8', padding: '6px 12px', borderRadius: '3px' }}>
-                    ✉️ {editorInChief.instEmail}
-                  </a>
-                )}
-                {editorInChief.personalEmail && (
-                  <a href={`mailto:${editorInChief.personalEmail}`} style={{ color: '#0B1B3A', textDecoration: 'none', background: '#F4F5F8', padding: '6px 12px', borderRadius: '3px' }}>
-                    ✉️ {editorInChief.personalEmail}
-                  </a>
-                )}
-                {editorInChief.orcid && (
-                  <a href={editorInChief.orcid.startsWith('http') ? editorInChief.orcid : `https://orcid.org/${editorInChief.orcid}`} target="_blank" rel="noopener noreferrer" style={{ color: '#5B8A00', fontWeight: 600, textDecoration: 'none', background: '#F4F8EC', padding: '6px 12px', borderRadius: '3px' }}>
-                    ORCID ↗
-                  </a>
-                )}
-                {(editorInChief.googleScholar || editorInChief.google_scholar) && (
-                  <a href={editorInChief.googleScholar || editorInChief.google_scholar} target="_blank" rel="noopener noreferrer" style={{ color: '#1A73E8', fontWeight: 500, textDecoration: 'none', background: '#ECF3FD', padding: '6px 12px', borderRadius: '3px' }}>
-                    Google Scholar ↗
-                  </a>
-                )}
-              </div>
-            </div>
+            ))}
           </div>
         </div>
 

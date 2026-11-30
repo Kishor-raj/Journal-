@@ -24,6 +24,10 @@ export async function approveApplication(id, data) {
   return apiClient.post(`/admin/editorial-applications/${id}/approve`, data)
 }
 
+export async function updateAcceptedApplicationRole(id, data) {
+  return apiClient.patch(`/admin/editorial-applications/${id}/role`, data)
+}
+
 export async function rejectApplication(id, data) {
   return apiClient.post(`/admin/editorial-applications/${id}/reject`, data)
 }

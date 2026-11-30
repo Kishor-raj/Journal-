@@ -130,14 +130,14 @@ router.get('/accepted', authenticate, requireRole('editor'), async (req, res) =>
 
 router.get('/latest-publication-meta', authenticate, requireRole('editor'), async (req, res) => {
   const { rows } = await pool.query(`
-    SELECT volume, issue, publication_year
+    SELECT volume, issue, publication_year, published_month_from, published_month_to
     FROM publications
     ORDER BY published_at DESC
     LIMIT 1
   `)
   const automated_crossref_enabled = await isAutomatedCrossrefEnabled()
   res.json({
-    ...(rows[0] || { volume: 1, issue: 1, publication_year: new Date().getFullYear() }),
+    ...(rows[0] || { volume: 1, issue: 1, publication_year: new Date().getFullYear(), published_month_from: null, published_month_to: null }),
     automated_crossref_enabled,
   })
 })

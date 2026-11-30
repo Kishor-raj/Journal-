@@ -32,7 +32,15 @@ export default function EditorialApplications() {
   // Members Tab
   const [members, setMembers] = useState([])
   const [membersLoading, setMembersLoading] = useState(false)
-  const [editingMember, setEditingMember] = useState(null)
+  const [updatingMemberId, setUpdatingMemberId] = useState(null)
+
+  const BOARD_ROLES = [
+    'Editor-in-Chief',
+    'Editorial Leadership',
+    'Editorial Board Member',
+    'National Editorial Board',
+    'International Editorial Board',
+  ]
 
   const loadApplications = async (page = 1) => {
     setLoading(true)
@@ -86,6 +94,19 @@ export default function EditorialApplications() {
       setMembers((prev) => prev.map((m) => (m.id === member.id ? { ...m, is_published: updated.is_published } : m)))
     } catch (err) {
       alert(err.message || 'Failed to update member status.')
+    }
+  }
+
+  const handleMemberRoleChange = async (member, newRoleTitle) => {
+    if (!newRoleTitle || newRoleTitle === member.role_title) return
+    setUpdatingMemberId(member.id)
+    try {
+      const updated = await updateEditorialMember(member.id, { role_title: newRoleTitle })
+      setMembers((prev) => prev.map((m) => (m.id === member.id ? { ...m, role_title: updated.role_title } : m)))
+    } catch (err) {
+      alert(err.message || 'Failed to update member role.')
+    } finally {
+      setUpdatingMemberId(null)
     }
   }
 
@@ -289,11 +310,12 @@ export default function EditorialApplications() {
                 onChange={(e) => setRoleFilter(e.target.value)}
                 style={filterSelectStyle}
               >
-                <option value="">All Preferred Roles</option>
+                <option value="">All Roles</option>
+                <option value="Editor-in-Chief">Editor-in-Chief</option>
+                <option value="Editorial Leadership">Editorial Leadership</option>
                 <option value="Editorial Board Member">Editorial Board Member</option>
                 <option value="National Editorial Board">National Editorial Board</option>
                 <option value="International Editorial Board">International Editorial Board</option>
-                <option value="Editorial Leadership">Editorial Leadership</option>
                 <option value="Reviewer">Reviewer</option>
               </select>
             </div>
@@ -372,8 +394,8 @@ export default function EditorialApplications() {
                         <div style={{ fontSize: '12px', color: '#9A7B23' }}>📍 {app.country}</div>
                       </td>
                       <td style={tdStyle}>
-                        <div style={{ fontWeight: 600, color: '#0B1B3A' }}>{app.preferred_role}</div>
-                        <div style={{ fontSize: '12px', color: '#6A728A' }}>{app.preferred_editorial_section}</div>
+                        <div style={{ fontWeight: 600, color: '#0B1B3A' }}>{app.appointed_role || app.preferred_role}</div>
+                        <div style={{ fontSize: '12px', color: '#6A728A' }}>{app.appointed_section || app.preferred_editorial_section}</div>
                       </td>
                       <td style={tdStyle}>
                         {app.existing_user_id ? (
@@ -521,7 +543,26 @@ export default function EditorialApplications() {
                       </div>
                     </td>
                     <td style={tdStyle}>
-                      <span style={{ fontWeight: 600, color: '#0B1B3A' }}>{m.role_title}</span>
+                      <select
+                        aria-label={`Role for ${m.name}`}
+                        value={m.role_title || 'Editorial Board Member'}
+                        disabled={updatingMemberId === m.id}
+                        onChange={(e) => handleMemberRoleChange(m, e.target.value)}
+                        style={{
+                          ...filterSelectStyle,
+                          padding: '5px 8px',
+                          fontSize: '12.5px',
+                          fontWeight: 600,
+                          opacity: updatingMemberId === m.id ? 0.6 : 1,
+                        }}
+                      >
+                        {!BOARD_ROLES.includes(m.role_title) && m.role_title && (
+                          <option value={m.role_title}>{m.role_title}</option>
+                        )}
+                        {BOARD_ROLES.map((role) => (
+                          <option key={role} value={role}>{role}</option>
+                        ))}
+                      </select>
                     </td>
                     <td style={tdStyle}>
                       <span style={{ fontSize: '12.5px', color: '#6A728A' }}>{m.editorial_section || 'General'}</span>

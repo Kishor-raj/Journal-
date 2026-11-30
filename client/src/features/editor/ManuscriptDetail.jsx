@@ -17,6 +17,11 @@ import {
 } from '../../services/editorialService'
 import { getFileAccess } from '../../services/fileService'
 import { formatDate } from '../../shared/utils/formatDate'
+import {
+  PUBLICATION_MONTHS,
+  getCurrentMonthName,
+  formatPublishedMonthRange,
+} from '../../shared/utils/publicationMonths'
 
 const styles = {
   page: {
@@ -212,7 +217,10 @@ export default function ManuscriptDetail() {
   const [publishSuccess, setPublishSuccess] = useState(false)
   const [publishing, setPublishing] = useState(false)
   const [publishModal, setPublishModal] = useState(false)
-  const [publishForm, setPublishForm] = useState({ volume: '', issue: '' })
+  const [publishForm, setPublishForm] = useState(() => {
+    const currentMonth = getCurrentMonthName()
+    return { volume: '', issue: '', published_month_from: currentMonth, published_month_to: currentMonth }
+  })
   const [retryingDoi, setRetryingDoi] = useState(false)
   const [retryDoiError, setRetryDoiError] = useState(null)
 
@@ -288,11 +296,24 @@ export default function ManuscriptDetail() {
   }
 
   const handlePublish = async () => {
+    const currentMonth = getCurrentMonthName()
     try {
       const meta = await getLatestPublicationMeta()
-      setPublishForm({ volume: String(meta.volume || 1), issue: String(meta.issue || 1), doi: '' })
+      setPublishForm({
+        volume: String(meta.volume || 1),
+        issue: String(meta.issue || 1),
+        published_month_from: currentMonth,
+        published_month_to: currentMonth,
+        doi: '',
+      })
     } catch {
-      setPublishForm({ volume: '1', issue: '1', doi: '' })
+      setPublishForm({
+        volume: '1',
+        issue: '1',
+        published_month_from: currentMonth,
+        published_month_to: currentMonth,
+        doi: '',
+      })
     }
     setPublishModal(true)
   }
@@ -334,6 +355,8 @@ export default function ManuscriptDetail() {
       await publishManuscript(id, {
         volume: publishForm.volume,
         issue: publishForm.issue,
+        published_month_from: publishForm.published_month_from,
+        published_month_to: publishForm.published_month_to,
       })
       const updated = await getManuscript(id).catch(() => null)
       if (updated) {
@@ -563,7 +586,7 @@ export default function ManuscriptDetail() {
               <div>
                 <span style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase' }}>Issue / Volume</span>
                 <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-ink-navy)', marginTop: '2px' }}>
-                  Vol. {manuscript.publication?.volume || 1}, Issue {manuscript.publication?.issue || 1} ({manuscript.publication?.publication_year || new Date().getFullYear()})
+                  Vol. {manuscript.publication?.volume || 1}, Issue {manuscript.publication?.issue || 1} ({formatPublishedMonthRange(manuscript.publication?.published_month_from, manuscript.publication?.published_month_to) || manuscript.publication?.publication_year || new Date().getFullYear()})
                 </div>
               </div>
               <div>
@@ -1220,6 +1243,33 @@ export default function ManuscriptDetail() {
                   placeholder="e.g. 1"
                   style={publishInputStyle}
                 />
+              </label>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <span style={styles.metaLabel}>Published Month (From)</span>
+                <select
+                  value={publishForm.published_month_from}
+                  onChange={(e) => setPublishForm({ ...publishForm, published_month_from: e.target.value })}
+                  style={publishInputStyle}
+                >
+                  {PUBLICATION_MONTHS.map((month) => (
+                    <option key={month} value={month}>{month}</option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <span style={styles.metaLabel}>Published Month (To)</span>
+                <select
+                  value={publishForm.published_month_to}
+                  onChange={(e) => setPublishForm({ ...publishForm, published_month_to: e.target.value })}
+                  style={publishInputStyle}
+                >
+                  {PUBLICATION_MONTHS.map((month) => (
+                    <option key={month} value={month}>{month}</option>
+                  ))}
+                </select>
               </label>
             </div>
 

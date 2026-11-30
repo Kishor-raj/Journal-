@@ -10,6 +10,9 @@ import {
   approveApplication,
   rejectApplication,
   getPublicEditorialBoard,
+  EDITORIAL_BOARD_POSITIONS,
+  updateAcceptedApplicationRole,
+  updateEditorialMember,
 } from './editorial-board.service.js'
 import { validateInvitationToken, syncUserProfileFromEditorialApplication, parseNameParts } from '../auth/auth.service.js'
 import pool from '../../config/db.js'
@@ -447,5 +450,114 @@ describe('Editorial Board Application Workflow', () => {
     await expect(
       approveApplication('app-approved-1', {}, 'admin-1', '127.0.0.1', 'Vitest')
     ).rejects.toThrow('This application has already been approved.')
+  })
+
+  it('includes Editor-in-Chief in EDITORIAL_BOARD_POSITIONS', () => {
+    expect(EDITORIAL_BOARD_POSITIONS).toContain('Editor-in-Chief')
+    expect(EDITORIAL_BOARD_POSITIONS).toContain('Editorial Leadership')
+    expect(EDITORIAL_BOARD_POSITIONS).toContain('Editorial Board Member')
+    expect(EDITORIAL_BOARD_POSITIONS).toContain('National Editorial Board')
+    expect(EDITORIAL_BOARD_POSITIONS).toContain('International Editorial Board')
+  })
+
+  it('updateAcceptedApplicationRole updates role to Editor-in-Chief across appointment and public member profile', async () => {
+    const mockClient = {
+      query: vi.fn(),
+      release: vi.fn(),
+    }
+    pool.connect.mockResolvedValueOnce(mockClient)
+
+    mockClient.query
+      .mockResolvedValueOnce({}) // BEGIN
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'app-accepted-1',
+          status: 'APPROVED',
+          full_name: 'Dr. Jane Smith',
+          preferred_role: 'National Editorial Board',
+          preferred_editorial_section: 'Artificial Intelligence',
+        }],
+      }) // SELECT editorial_applications
+      .mockResolvedValueOnce({ rows: [{ id: 'appt-1', position: 'National Editorial Board', section: 'Artificial Intelligence' }] }) // SELECT editorial_appointments
+      .mockResolvedValueOnce({ rows: [{ id: 'member-1', role_title: 'National Editorial Board', editorial_section: 'Artificial Intelligence', is_published: true }] }) // SELECT editorial_members
+      .mockResolvedValueOnce({}) // UPDATE editorial_appointments
+      .mockResolvedValueOnce({ rows: [{ id: 'member-1', role_title: 'Editor-in-Chief', editorial_section: 'Artificial Intelligence', is_published: true }] }) // UPDATE editorial_members
+      .mockResolvedValueOnce({}) // INSERT audit_logs
+      .mockResolvedValueOnce({}) // COMMIT
+
+    const result = await updateAcceptedApplicationRole(
+      'app-accepted-1',
+      { position: 'Editor-in-Chief', section: 'Artificial Intelligence', is_published: true },
+      'admin-1',
+      '127.0.0.1',
+      'Vitest'
+    )
+
+    expect(result.success).toBe(true)
+    expect(result.position).toBe('Editor-in-Chief')
+    expect(result.editorial_member_id).toBe('member-1')
+    expect(result.is_published).toBe(true)
+    expect(mockClient.release).toHaveBeenCalled()
+  })
+
+  it('updateAcceptedApplicationRole rejects non-accepted applications', async () => {
+    const mockClient = {
+      query: vi.fn(),
+      release: vi.fn(),
+    }
+    pool.connect.mockResolvedValueOnce(mockClient)
+
+    mockClient.query
+      .mockResolvedValueOnce({}) // BEGIN
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'app-pending-1',
+          status: 'UNDER_REVIEW',
+        }],
+      }) // SELECT editorial_applications
+      .mockResolvedValueOnce({}) // ROLLBACK
+
+    await expect(
+      updateAcceptedApplicationRole('app-pending-1', { position: 'Editor-in-Chief' }, 'admin-1')
+    ).rejects.toThrow(/only be changed after the application has been accepted/i)
+  })
+
+  it('updateEditorialMember syncs role_title changes back to editorial_appointments', async () => {
+    const mockClient = {
+      query: vi.fn(),
+      release: vi.fn(),
+    }
+    pool.connect.mockResolvedValueOnce(mockClient)
+
+    mockClient.query
+      .mockResolvedValueOnce({}) // BEGIN
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'member-2',
+          appointment_id: 'appt-2',
+          application_id: 'app-2',
+          role_title: 'Editorial Board Member',
+          editorial_section: 'Cyber Security',
+          is_published: true,
+        }],
+      }) // SELECT editorial_members FOR UPDATE
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'member-2',
+          role_title: 'Editor-in-Chief',
+          editorial_section: 'Cyber Security',
+          is_published: true,
+        }],
+      }) // UPDATE editorial_members
+      .mockResolvedValueOnce({}) // UPDATE editorial_appointments
+      .mockResolvedValueOnce({}) // INSERT audit_logs
+      .mockResolvedValueOnce({}) // COMMIT
+
+    const updated = await updateEditorialMember('member-2', { role_title: 'Editor-in-Chief' }, 'admin-1', '127.0.0.1', 'Vitest')
+    expect(updated.role_title).toBe('Editor-in-Chief')
+    const syncedAppt = mockClient.query.mock.calls.some(([sql]) =>
+      String(sql).includes('UPDATE editorial_appointments')
+    )
+    expect(syncedAppt).toBe(true)
   })
 })
