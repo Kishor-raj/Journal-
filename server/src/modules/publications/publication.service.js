@@ -9,6 +9,37 @@ import { sendPublicationCertificate } from '../notification/manuscript-notificat
 const DEFAULT_VOLUME = 1
 const DEFAULT_ISSUE = 1
 
+export const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+]
+
+export function getCurrentMonthName(date = new Date()) {
+  return MONTH_NAMES[date.getMonth()]
+}
+
+export function normalizeMonthName(value, fallback = null) {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return fallback
+  }
+  const clean = String(value).trim().toLowerCase()
+  const matched = MONTH_NAMES.find((m) => m.toLowerCase() === clean)
+  if (!matched) {
+    throw new AppError(`Invalid month '${value}'. Must be one of January–December.`, 400)
+  }
+  return matched
+}
+
 function twoDigitYear(value) {
   const num = Number(value)
   if (!Number.isFinite(num)) return '00'
@@ -160,10 +191,18 @@ export function validatePublicationMetadata(metadata = {}) {
       ? metadata.article_url.trim() || null
       : null
 
+  const defaultMonth = getCurrentMonthName()
+  const rawFrom = metadata.published_month_from ?? metadata.from_month ?? metadata.month_from
+  const rawTo = metadata.published_month_to ?? metadata.to_month ?? metadata.month_to
+  const publishedMonthFrom = normalizeMonthName(rawFrom, defaultMonth)
+  const publishedMonthTo = normalizeMonthName(rawTo, publishedMonthFrom)
+
   return {
     volume,
     issue,
     publicationYear: new Date().getFullYear(),
+    publishedMonthFrom,
+    publishedMonthTo,
     doi,
     articleUrl,
   }
@@ -188,6 +227,8 @@ export async function createPublicationRow(client, {
   volume,
   issue,
   publicationYear,
+  publishedMonthFrom = null,
+  publishedMonthTo = null,
   doi = null,
   doiSuffix = null,
   doiStatus = 'not_assigned',
@@ -198,12 +239,14 @@ export async function createPublicationRow(client, {
 }) {
   const result = await client.query(
     `INSERT INTO publications
-       (manuscript_id, volume, issue, publication_year, doi, doi_suffix, doi_status, doi_environment, doi_batch_id, doi_deposit_filename, article_url, published_at, published_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), $12)
+       (manuscript_id, volume, issue, publication_year, published_month_from, published_month_to, doi, doi_suffix, doi_status, doi_environment, doi_batch_id, doi_deposit_filename, article_url, published_at, published_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), $14)
      ON CONFLICT (manuscript_id) DO UPDATE
        SET volume = EXCLUDED.volume,
            issue = EXCLUDED.issue,
            publication_year = EXCLUDED.publication_year,
+           published_month_from = COALESCE(EXCLUDED.published_month_from, publications.published_month_from),
+           published_month_to = COALESCE(EXCLUDED.published_month_to, publications.published_month_to),
            doi = COALESCE(publications.doi, EXCLUDED.doi),
            doi_suffix = COALESCE(publications.doi_suffix, EXCLUDED.doi_suffix),
            doi_status = CASE
@@ -222,6 +265,8 @@ export async function createPublicationRow(client, {
       volume,
       issue,
       publicationYear,
+      publishedMonthFrom,
+      publishedMonthTo,
       doi,
       doiSuffix,
       doiStatus,

@@ -321,12 +321,29 @@ export async function sendMajorRevisionRequested(manuscriptId, decisionId) {
   }
 }
 
-export async function sendDraftReminder(manuscriptId) {
+export async function sendDraftReminder(manuscriptId, options = {}) {
   try {
+    const cooldownDays = Math.max(1, Number(options.cooldownDays) || 7)
     const ctx = await loadManuscriptContext(manuscriptId)
     if (!ctx || !ctx.recipientEmail) {
       console.error(`[MANUSCRIPT_NOTIFY] Cannot send draft_reminder: missing context for ${manuscriptId}`)
       return { success: false, skipped: true, reason: 'missing_context' }
+    }
+
+    // Enforce max 1 draft reminder mail per 1 week (cooldownDays) per user for a single draft manuscript
+    const recentRes = await pool.query(
+      `SELECT id
+       FROM email_notifications
+       WHERE manuscript_id = $1
+         AND template_key = 'draft_reminder'
+         AND status IN ('sent', 'queued', 'sending', 'retrying')
+         AND COALESCE(sent_at, created_at) >= now() - ($2 || ' days')::interval
+         AND (recipient_user_id = $3 OR recipient_user_id IS NULL)
+       LIMIT 1`,
+      [manuscriptId, String(cooldownDays), ctx.recipientUserId || null]
+    )
+    if (recentRes.rows.length > 0) {
+      return { success: false, skipped: true, reason: 'weekly_cooldown_active' }
     }
 
     const result = await enqueueNotification('draft_reminder', ctx.recipientUserId, {
@@ -421,8 +438,8 @@ function contentId(value) {
 }
 
 export async function findDraftsEligibleForReminder(options = {}) {
-  const reminderAfterDays = options.reminderAfterDays || 3
-  const cooldownDays = options.cooldownDays || 7
+  const reminderAfterDays = Math.max(1, Number(options.reminderAfterDays) || 7)
+  const cooldownDays = Math.max(1, Number(options.cooldownDays) || 7)
 
   const result = await pool.query(
     `SELECT m.id, m.title, m.submission_number, m.updated_at, m.submitted_by
@@ -436,8 +453,9 @@ export async function findDraftsEligibleForReminder(options = {}) {
          SELECT 1 FROM email_notifications en
          WHERE en.manuscript_id = m.id
            AND en.template_key = 'draft_reminder'
-           AND en.status IN ('sent', 'queued')
-           AND en.created_at >= now() - ($2 || ' days')::interval
+           AND en.status IN ('sent', 'queued', 'sending', 'retrying')
+           AND COALESCE(en.sent_at, en.created_at) >= now() - ($2 || ' days')::interval
+           AND (en.recipient_user_id = m.submitted_by OR en.recipient_user_id IS NULL)
        )
      ORDER BY m.updated_at ASC`,
     [String(reminderAfterDays), String(cooldownDays)]
@@ -447,12 +465,13 @@ export async function findDraftsEligibleForReminder(options = {}) {
 }
 
 export async function processDraftReminders(options = {}) {
-  const drafts = await findDraftsEligibleForReminder(options)
+  const cooldownDays = Math.max(1, Number(options.cooldownDays) || 7)
+  const drafts = await findDraftsEligibleForReminder({ ...options, cooldownDays })
   const results = []
 
   for (const draft of drafts) {
     try {
-      const result = await sendDraftReminder(draft.id)
+      const result = await sendDraftReminder(draft.id, { cooldownDays })
       results.push({ manuscript_id: draft.id, ...result })
     } catch (err) {
       console.error(`[MANUSCRIPT_NOTIFY] Draft reminder failed for ${draft.id}:`, err.message)

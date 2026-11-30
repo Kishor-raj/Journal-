@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { sendSubmissionReceived, sendDeskRejected, sendEditorialAccepted, sendEditorialRejected } from '../src/modules/notification/manuscript-notification.service.js'
+import {
+  sendSubmissionReceived,
+  sendDeskRejected,
+  sendEditorialAccepted,
+  sendEditorialRejected,
+  sendDraftReminder,
+  findDraftsEligibleForReminder,
+} from '../src/modules/notification/manuscript-notification.service.js'
 import pool from '../src/config/db.js'
 
 vi.mock('../src/config/db.js', () => ({
@@ -185,5 +192,75 @@ describe('Manuscript notification dispatcher', () => {
     const callArgs = enqueueNotification.mock.calls[0]
     expect(callArgs[2].comments_to_author).toBe('Comments for author')
     expect(callArgs[2]).not.toHaveProperty('internal_notes')
+  })
+
+  it('findDraftsEligibleForReminder defaults to 7 days (1 week) after update and 7 days cooldown', async () => {
+    pool.query.mockResolvedValueOnce({ rows: [{ id: 'm-draft-1' }] })
+
+    const rows = await findDraftsEligibleForReminder()
+    expect(rows).toEqual([{ id: 'm-draft-1' }])
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining("en.status IN ('sent', 'queued', 'sending', 'retrying')"),
+      ['7', '7']
+    )
+  })
+
+  it('sendDraftReminder skips sending when a reminder was already sent within 1 week for that draft', async () => {
+    pool.query
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'm-draft-1',
+          title: 'Draft Paper',
+          submission_number: 'IJIDCR-26-0001',
+          journal_id: 'j1',
+          submitted_by: 'u1',
+          submitted_at: null,
+          updated_at: new Date(),
+          current_status: 'draft',
+          journal_name: 'Test Journal',
+        }],
+      })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'u1', email: 'author@example.com', first_name: 'Jane', last_name: 'Doe', display_name: 'Jane' }],
+      })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'existing-notif-1' }],
+      })
+
+    const result = await sendDraftReminder('m-draft-1')
+    expect(result).toEqual({ success: false, skipped: true, reason: 'weekly_cooldown_active' })
+    expect(enqueueNotification).not.toHaveBeenCalled()
+  })
+
+  it('sendDraftReminder sends 1 reminder when no reminder exists in the past week', async () => {
+    pool.query
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'm-draft-2',
+          title: 'Draft Paper 2',
+          submission_number: 'IJIDCR-26-0002',
+          journal_id: 'j1',
+          submitted_by: 'u1',
+          submitted_at: null,
+          updated_at: new Date(),
+          current_status: 'draft',
+          journal_name: 'Test Journal',
+        }],
+      })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'u1', email: 'author@example.com', first_name: 'Jane', last_name: 'Doe', display_name: 'Jane' }],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+
+    const result = await sendDraftReminder('m-draft-2')
+    expect(result.success).toBe(true)
+    expect(enqueueNotification).toHaveBeenCalledWith(
+      'draft_reminder',
+      'u1',
+      expect.objectContaining({
+        manuscript_id: 'm-draft-2',
+        recipient_email: 'author@example.com',
+      })
+    )
   })
 })

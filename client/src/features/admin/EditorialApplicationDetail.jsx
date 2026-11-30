@@ -6,6 +6,7 @@ import {
   requestClarification,
   updateApplicationStatus,
   approveApplication,
+  updateAcceptedApplicationRole,
   rejectApplication,
   resendInvitation,
 } from './services/editorialAdminService'
@@ -25,10 +26,11 @@ const EDITORIAL_SECTIONS = [
 ]
 
 const POSITIONS = [
+  'Editor-in-Chief',
+  'Editorial Leadership',
   'Editorial Board Member',
   'National Editorial Board',
   'International Editorial Board',
-  'Editorial Leadership',
 ]
 
 export default function EditorialApplicationDetail() {
@@ -74,6 +76,13 @@ export default function EditorialApplicationDetail() {
   const [rejecting, setRejecting] = useState(false)
 
   const [resending, setResending] = useState(false)
+  const [editingRole, setEditingRole] = useState(false)
+  const [roleForm, setRoleForm] = useState({
+    position: POSITIONS[0],
+    section: EDITORIAL_SECTIONS[0],
+    is_published: true,
+  })
+  const [savingRole, setSavingRole] = useState(false)
 
   const loadDetail = async () => {
     setLoading(true)
@@ -93,13 +102,19 @@ export default function EditorialApplicationDetail() {
       setVerificationNotes(data.verification_notes || '')
       setAdminRemarks(data.admin_remarks || '')
       setApproveForm({
-        position: (data.preferred_role && POSITIONS.includes(data.preferred_role)) ? data.preferred_role : POSITIONS[0],
+        position: (data.preferred_role && POSITIONS.includes(data.preferred_role)) ? data.preferred_role : 'Editorial Board Member',
         section: data.preferred_editorial_section || EDITORIAL_SECTIONS[0],
         appointment_date: new Date().toISOString().split('T')[0],
         term_start_date: new Date().toISOString().split('T')[0],
         term_end_date: '',
         is_published: true,
         notes: '',
+      })
+      const currentPos = data.member_role_title || data.appointment_position || data.preferred_role
+      setRoleForm({
+        position: (currentPos && POSITIONS.includes(currentPos)) ? currentPos : 'Editorial Board Member',
+        section: data.member_editorial_section || data.appointment_section || data.preferred_editorial_section || EDITORIAL_SECTIONS[0],
+        is_published: data.member_is_published !== undefined && data.member_is_published !== null ? Boolean(data.member_is_published) : true,
       })
     } catch (err) {
       setErrorMsg(err.message || 'Failed to load application details.')
@@ -202,6 +217,23 @@ export default function EditorialApplicationDetail() {
       setErrorMsg(err.message || 'Failed to resend invitation.')
     } finally {
       setResending(false)
+    }
+  }
+
+  const handleSaveRole = async (e) => {
+    e.preventDefault()
+    setSavingRole(true)
+    setErrorMsg('')
+    setActionSuccess('')
+    try {
+      await updateAcceptedApplicationRole(id, roleForm)
+      setEditingRole(false)
+      setActionSuccess(`Role updated to "${roleForm.position}" and synced with the Editorial Board page.`)
+      await loadDetail()
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to update editorial board role.')
+    } finally {
+      setSavingRole(false)
     }
   }
 
@@ -313,7 +345,7 @@ export default function EditorialApplicationDetail() {
               fontWeight: 700,
               letterSpacing: '0.02em',
             }}>
-              <span>✓ Accepted &amp; Appointed (Read-Only)</span>
+              <span>✓ Accepted &amp; Appointed</span>
             </div>
           ) : application.status === 'REJECTED' ? (
             <div style={{
@@ -422,35 +454,128 @@ export default function EditorialApplicationDetail() {
           borderRadius: '4px',
           padding: '16px 20px',
           marginBottom: '24px',
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: '16px',
-          alignItems: 'center',
-          justifyContent: 'space-between',
         }}>
-          <div>
-            <div style={{ fontSize: '11.5px', fontWeight: 700, color: '#047857', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '4px' }}>
-              Editorial Board Member Appointed
+          <div style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '16px',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}>
+            <div>
+              <div style={{ fontSize: '11.5px', fontWeight: 700, color: '#047857', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '4px' }}>
+                Editorial Board Member Appointed
+              </div>
+              <div style={{ fontSize: '15px', fontWeight: 700, color: '#0B1B3A' }}>
+                {application.member_role_title || application.appointment_position || application.preferred_role} — {application.member_editorial_section || application.appointment_section || application.preferred_editorial_section}
+              </div>
+              <div style={{ fontSize: '12.5px', color: '#6A728A', marginTop: '3px' }}>
+                Appointed: {application.appointment_date ? new Date(application.appointment_date).toLocaleDateString() : 'Active'} • Term: {application.term_start_date ? new Date(application.term_start_date).toLocaleDateString() : 'Active'} {application.term_end_date ? `to ${new Date(application.term_end_date).toLocaleDateString()}` : '(Ongoing)'}
+              </div>
             </div>
-            <div style={{ fontSize: '15px', fontWeight: 700, color: '#0B1B3A' }}>
-              {application.appointment_position || application.preferred_role} — {application.appointment_section || application.preferred_editorial_section}
-            </div>
-            <div style={{ fontSize: '12.5px', color: '#6A728A', marginTop: '3px' }}>
-              Appointed: {application.appointment_date ? new Date(application.appointment_date).toLocaleDateString() : 'Active'} • Term: {application.term_start_date ? new Date(application.term_start_date).toLocaleDateString() : 'Active'} {application.term_end_date ? `to ${new Date(application.term_end_date).toLocaleDateString()}` : '(Ongoing)'}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span style={{
+                background: application.member_is_published ? '#ECFDF5' : '#F3F4F6',
+                color: application.member_is_published ? '#047857' : '#6B7280',
+                padding: '4px 10px',
+                borderRadius: '12px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+              }}>
+                {application.member_is_published ? 'Published on Public Board ✓' : 'Hidden from Public Board'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setEditingRole((prev) => !prev)}
+                style={{
+                  background: editingRole ? '#F0ECE3' : '#0B1B3A',
+                  color: editingRole ? '#0B1B3A' : '#FFFFFF',
+                  border: 'none',
+                  padding: '6px 14px',
+                  borderRadius: '3px',
+                  fontSize: '12.5px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  fontFamily: 'var(--font-body)',
+                }}
+              >
+                {editingRole ? 'Cancel Role Edit' : 'Change Role'}
+              </button>
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{
-              background: application.member_is_published ? '#ECFDF5' : '#F3F4F6',
-              color: application.member_is_published ? '#047857' : '#6B7280',
-              padding: '4px 10px',
-              borderRadius: '12px',
-              fontSize: '11.5px',
-              fontWeight: 700,
-            }}>
-              {application.member_is_published ? 'Published on Public Board ✓' : 'Hidden from Public Board'}
-            </span>
-          </div>
+
+          {editingRole && (
+            <form
+              onSubmit={handleSaveRole}
+              style={{
+                marginTop: '16px',
+                paddingTop: '16px',
+                borderTop: '1px solid #D1FAE5',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                gap: '12px',
+                alignItems: 'end',
+              }}
+            >
+              <div>
+                <label style={labelStyle}>Editorial Board Role Name</label>
+                <select
+                  value={roleForm.position}
+                  onChange={(e) => setRoleForm((prev) => ({ ...prev, position: e.target.value }))}
+                  style={inputStyle}
+                >
+                  {POSITIONS.map((p) => (
+                    <option key={p} value={p}>{p}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label style={labelStyle}>Editorial Section</label>
+                <select
+                  value={roleForm.section}
+                  onChange={(e) => setRoleForm((prev) => ({ ...prev, section: e.target.value }))}
+                  style={inputStyle}
+                >
+                  {EDITORIAL_SECTIONS.map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#0B1B3A', cursor: 'pointer', paddingBottom: '8px' }}>
+                  <input
+                    type="checkbox"
+                    checked={roleForm.is_published}
+                    onChange={(e) => setRoleForm((prev) => ({ ...prev, is_published: e.target.checked }))}
+                    style={{ width: '16px', height: '16px', accentColor: '#C4A24C' }}
+                  />
+                  Show on Public Editorial Board
+                </label>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <button
+                  type="submit"
+                  disabled={savingRole}
+                  style={{
+                    background: '#047857',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    padding: '8px 18px',
+                    borderRadius: '3px',
+                    fontSize: '13px',
+                    fontWeight: 700,
+                    cursor: savingRole ? 'not-allowed' : 'pointer',
+                    fontFamily: 'var(--font-body)',
+                  }}
+                >
+                  {savingRole ? 'Saving...' : 'Save Role Changes'}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       )}
 

@@ -39,6 +39,14 @@ export const PREFERRED_ROLES = [
   'Reviewer',
 ]
 
+export const EDITORIAL_BOARD_POSITIONS = [
+  'Editor-in-Chief',
+  'Editorial Leadership',
+  'Editorial Board Member',
+  'National Editorial Board',
+  'International Editorial Board',
+]
+
 export const REVIEW_CAPACITY_OPTIONS = [
   '1–2 manuscripts/month',
   '3–5 manuscripts/month',
@@ -681,7 +689,10 @@ export async function getAdminApplications(filters = {}) {
            ea.designation, ea.department, ea.institution, ea.country, ea.phone,
            ea.profile_image_url, ea.orcid_id, ea.google_scholar_h_index,
            ea.highest_qualification, ea.specialization, ea.primary_research_area,
-           ea.preferred_editorial_section, ea.preferred_role, ea.status,
+           ea.preferred_editorial_section, ea.preferred_role,
+           COALESCE(em.role_title, ap.position) AS appointed_role,
+           COALESCE(em.editorial_section, ap.section) AS appointed_section,
+           ea.status,
            ea.verification_status, ea.cv_file_url, ea.cv_file_name,
            ea.created_at, ea.updated_at, ea.reviewed_at,
            u.id AS existing_user_id, u.is_email_verified AS user_email_verified,
@@ -690,6 +701,20 @@ export async function getAdminApplications(filters = {}) {
     FROM editorial_applications ea
     LEFT JOIN users u ON u.email = ea.email
     LEFT JOIN editorial_role_grants rg ON rg.application_id = ea.id AND rg.status = 'PENDING'
+    LEFT JOIN LATERAL (
+      SELECT position, section
+      FROM editorial_appointments
+      WHERE application_id = ea.id
+      ORDER BY created_at DESC
+      LIMIT 1
+    ) ap ON true
+    LEFT JOIN LATERAL (
+      SELECT role_title, editorial_section
+      FROM editorial_members
+      WHERE application_id = ea.id
+      ORDER BY created_at DESC
+      LIMIT 1
+    ) em ON true
     WHERE 1=1
   `
   const params = []
@@ -730,7 +755,7 @@ export async function getAdminApplications(filters = {}) {
   }
 
   if (role && String(role).trim()) {
-    query += ` AND ea.preferred_role ILIKE $${paramIdx}`
+    query += ` AND (ea.preferred_role ILIKE $${paramIdx} OR COALESCE(em.role_title, ap.position) ILIKE $${paramIdx})`
     params.push(String(role).trim())
     paramIdx++
   }
@@ -766,6 +791,20 @@ export async function getAdminApplications(filters = {}) {
     SELECT COUNT(*) as filtered_total
     FROM editorial_applications ea
     LEFT JOIN users u ON u.email = ea.email
+    LEFT JOIN LATERAL (
+      SELECT position, section
+      FROM editorial_appointments
+      WHERE application_id = ea.id
+      ORDER BY created_at DESC
+      LIMIT 1
+    ) ap ON true
+    LEFT JOIN LATERAL (
+      SELECT role_title, editorial_section
+      FROM editorial_members
+      WHERE application_id = ea.id
+      ORDER BY created_at DESC
+      LIMIT 1
+    ) em ON true
     WHERE 1=1
   `
   const countParams = []
@@ -802,7 +841,7 @@ export async function getAdminApplications(filters = {}) {
     cIdx++
   }
   if (role && String(role).trim()) {
-    countQuery += ` AND ea.preferred_role ILIKE $${cIdx}`
+    countQuery += ` AND (ea.preferred_role ILIKE $${cIdx} OR COALESCE(em.role_title, ap.position) ILIKE $${cIdx})`
     countParams.push(String(role).trim())
     cIdx++
   }
@@ -843,9 +882,12 @@ export async function getAdminApplicationDetail(id) {
             rg.token_expires_at AS role_grant_expires_at, rg.granted_at AS role_grant_granted_at,
             rg.used_at AS role_grant_used_at,
             ap.id AS appointment_id, ap.status AS appointment_status,
-            ap.position AS appointment_position, ap.section AS appointment_section,
+            COALESCE(em.role_title, ap.position) AS appointment_position,
+            COALESCE(em.editorial_section, ap.section) AS appointment_section,
             ap.appointment_date, ap.term_start_date, ap.term_end_date,
-            em.id AS editorial_member_id, em.reviewer_id AS member_reviewer_id, em.is_published AS member_is_published,
+            em.id AS editorial_member_id, em.role_title AS member_role_title,
+            em.editorial_section AS member_editorial_section,
+            em.reviewer_id AS member_reviewer_id, em.is_published AS member_is_published,
             em.display_order AS member_display_order
      FROM editorial_applications ea
      LEFT JOIN users u ON u.email = ea.email
@@ -1417,49 +1459,249 @@ export async function listAllEditorialMembers() {
   return result.rows
 }
 
-export async function updateEditorialMember(memberId, updateData, adminUserId, ip, userAgent) {
-  const current = await pool.query('SELECT * FROM editorial_members WHERE id = $1', [memberId])
-  if (current.rows.length === 0) throw new AppError('Editorial member not found', 404)
-
-  const allowedFields = [
-    'name', 'academic_title', 'designation', 'department', 'institution',
-    'country', 'role_title', 'editorial_section', 'research_areas',
-    'profile_image_url', 'orcid', 'google_scholar', 'scopus', 'wos',
-    'profile_link', 'display_order', 'is_published', 'reviewer_id',
-  ]
-
-  const sets = []
-  const params = []
-  let pIdx = 1
-
-  for (const field of allowedFields) {
-    if (updateData[field] !== undefined) {
-      sets.push(`${field} = $${pIdx++}`)
-      params.push(updateData[field])
-    }
+export async function updateAcceptedApplicationRole(applicationId, roleData = {}, adminUserId, ip, userAgent) {
+  const rawPosition = String(roleData.position || roleData.role_title || '').trim()
+  if (!rawPosition) {
+    throw new AppError('Role name is required.', 400)
+  }
+  if (rawPosition.length > 100) {
+    throw new AppError('Role name must not exceed 100 characters.', 400)
   }
 
-  if (sets.length === 0) return current.rows[0]
+  const canonicalPosition =
+    EDITORIAL_BOARD_POSITIONS.find((p) => p.toLowerCase() === rawPosition.toLowerCase()) || rawPosition
+  const nextSection = roleData.section !== undefined && String(roleData.section).trim()
+    ? String(roleData.section).trim()
+    : null
+  const nextIsPublished = typeof roleData.is_published === 'boolean' ? roleData.is_published : null
 
-  sets.push(`updated_at = now()`)
-  params.push(memberId)
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
 
-  const query = `UPDATE editorial_members SET ${sets.join(', ')} WHERE id = $${pIdx} RETURNING *`
-  const result = await pool.query(query, params)
+    const appRes = await client.query(
+      'SELECT * FROM editorial_applications WHERE id = $1 FOR UPDATE',
+      [applicationId]
+    )
+    if (appRes.rows.length === 0) throw new AppError('Application not found', 404)
+    const app = appRes.rows[0]
 
-  await pool.query(
-    `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, new_values, ip_address, user_agent)
-     VALUES ($1, 'editorial_member_updated', 'editorial_members', $2, $3, $4, $5)`,
-    [
-      adminUserId,
-      memberId,
-      JSON.stringify(updateData),
-      ip || null,
-      userAgent || null,
+    if (!['APPROVED', 'ACTIVE_MEMBER'].includes(app.status)) {
+      throw new AppError('Role can only be changed after the application has been accepted.', 400)
+    }
+
+    const apRes = await client.query(
+      'SELECT * FROM editorial_appointments WHERE application_id = $1 FOR UPDATE',
+      [applicationId]
+    )
+    const emRes = await client.query(
+      'SELECT * FROM editorial_members WHERE application_id = $1 FOR UPDATE',
+      [applicationId]
+    )
+
+    const previousPosition = emRes.rows[0]?.role_title || apRes.rows[0]?.position || app.preferred_role
+    const previousSection = emRes.rows[0]?.editorial_section || apRes.rows[0]?.section || app.preferred_editorial_section
+    const resolvedSection = nextSection || previousSection || 'General'
+
+    let appointmentId = apRes.rows[0]?.id || null
+    if (appointmentId) {
+      await client.query(
+        `UPDATE editorial_appointments
+         SET position = $1,
+             section = $2,
+             updated_at = now()
+         WHERE id = $3`,
+        [canonicalPosition, resolvedSection, appointmentId]
+      )
+    } else {
+      const insertedAp = await client.query(
+        `INSERT INTO editorial_appointments (
+           application_id, user_id, reviewer_id, position, section, status
+         ) VALUES ($1, $2, $3, $4, $5, 'ACTIVE')
+         RETURNING id`,
+        [applicationId, app.user_id || null, app.reviewer_id || null, canonicalPosition, resolvedSection]
+      )
+      appointmentId = insertedAp.rows[0].id
+    }
+
+    let updatedMember = null
+    if (emRes.rows.length > 0) {
+      const memberUpdate = await client.query(
+        `UPDATE editorial_members
+         SET role_title = $1,
+             editorial_section = $2,
+             is_published = COALESCE($3, is_published),
+             appointment_id = COALESCE(appointment_id, $4),
+             updated_at = now()
+         WHERE id = $5
+         RETURNING *`,
+        [canonicalPosition, resolvedSection, nextIsPublished, appointmentId, emRes.rows[0].id]
+      )
+      updatedMember = memberUpdate.rows[0]
+    } else {
+      const memberInsert = await client.query(
+        `INSERT INTO editorial_members (
+           user_id, appointment_id, application_id, reviewer_id, name, academic_title,
+           designation, department, institution, country, role_title,
+           editorial_section, research_areas, profile_image_url,
+           profile_image_public_id, orcid, google_scholar, scopus, wos,
+           display_order, is_published
+         ) VALUES (
+           $1, $2, $3, $4, $5,
+           $6, $7, $8, $9, $10,
+           $11, $12, $13,
+           $14, $15, $16, $17, $18, $19,
+           0, $20
+         )
+         RETURNING *`,
+        [
+          app.user_id || null,
+          appointmentId,
+          applicationId,
+          app.reviewer_id || null,
+          app.full_name,
+          app.academic_title,
+          app.designation,
+          app.department,
+          app.institution,
+          app.country,
+          canonicalPosition,
+          resolvedSection,
+          app.research_keywords || [],
+          app.profile_image_url,
+          app.profile_image_public_id,
+          app.orcid_id,
+          app.google_scholar_url,
+          app.scopus_url || app.scopus_id,
+          app.wos_profile_url || app.wos_researcher_id,
+          nextIsPublished ?? true,
+        ]
+      )
+      updatedMember = memberInsert.rows[0]
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, old_values, new_values, ip_address, user_agent)
+       VALUES ($1, 'editorial_member_role_updated', 'editorial_application', $2, $3, $4, $5, $6)`,
+      [
+        adminUserId,
+        applicationId,
+        JSON.stringify({ position: previousPosition, section: previousSection }),
+        JSON.stringify({
+          position: canonicalPosition,
+          section: resolvedSection,
+          is_published: updatedMember?.is_published ?? true,
+        }),
+        ip || null,
+        userAgent || null,
+      ]
+    )
+
+    await client.query('COMMIT')
+
+    return {
+      success: true,
+      application_id: applicationId,
+      appointment_id: appointmentId,
+      editorial_member_id: updatedMember?.id || null,
+      position: canonicalPosition,
+      section: resolvedSection,
+      is_published: updatedMember?.is_published ?? true,
+    }
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function updateEditorialMember(memberId, updateData, adminUserId, ip, userAgent) {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+
+    const current = await client.query('SELECT * FROM editorial_members WHERE id = $1 FOR UPDATE', [memberId])
+    if (current.rows.length === 0) throw new AppError('Editorial member not found', 404)
+    const member = current.rows[0]
+
+    const normalizedData = { ...updateData }
+    if (normalizedData.role_title !== undefined) {
+      const rawRole = String(normalizedData.role_title || '').trim()
+      if (!rawRole) throw new AppError('Role title cannot be empty.', 400)
+      if (rawRole.length > 100) throw new AppError('Role title must not exceed 100 characters.', 400)
+      normalizedData.role_title =
+        EDITORIAL_BOARD_POSITIONS.find((p) => p.toLowerCase() === rawRole.toLowerCase()) || rawRole
+    }
+
+    const allowedFields = [
+      'name', 'academic_title', 'designation', 'department', 'institution',
+      'country', 'role_title', 'editorial_section', 'research_areas',
+      'profile_image_url', 'orcid', 'google_scholar', 'scopus', 'wos',
+      'profile_link', 'display_order', 'is_published', 'reviewer_id',
     ]
-  )
 
-  return result.rows[0]
+    const sets = []
+    const params = []
+    let pIdx = 1
+
+    for (const field of allowedFields) {
+      if (normalizedData[field] !== undefined) {
+        sets.push(`${field} = $${pIdx++}`)
+        params.push(normalizedData[field])
+      }
+    }
+
+    if (sets.length === 0) {
+      await client.query('COMMIT')
+      return member
+    }
+
+    sets.push(`updated_at = now()`)
+    params.push(memberId)
+
+    const query = `UPDATE editorial_members SET ${sets.join(', ')} WHERE id = $${pIdx} RETURNING *`
+    const result = await client.query(query, params)
+    const updated = result.rows[0]
+
+    if ((normalizedData.role_title !== undefined || normalizedData.editorial_section !== undefined) && (member.appointment_id || member.application_id)) {
+      await client.query(
+        `UPDATE editorial_appointments
+         SET position = COALESCE($1, position),
+             section = COALESCE($2, section),
+             updated_at = now()
+         WHERE ($3::uuid IS NOT NULL AND id = $3)
+            OR ($4::uuid IS NOT NULL AND application_id = $4)`,
+        [
+          normalizedData.role_title ?? null,
+          normalizedData.editorial_section ?? null,
+          member.appointment_id || null,
+          member.application_id || null,
+        ]
+      )
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, old_values, new_values, ip_address, user_agent)
+       VALUES ($1, 'editorial_member_updated', 'editorial_members', $2, $3, $4, $5, $6)`,
+      [
+        adminUserId,
+        memberId,
+        JSON.stringify({ role_title: member.role_title, editorial_section: member.editorial_section, is_published: member.is_published }),
+        JSON.stringify(normalizedData),
+        ip || null,
+        userAgent || null,
+      ]
+    )
+
+    await client.query('COMMIT')
+    return updated
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw err
+  } finally {
+    client.release()
+  }
 }
 
 export async function deleteEditorialMember(memberId, adminUserId, ip, userAgent) {

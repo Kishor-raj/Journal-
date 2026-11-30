@@ -11,6 +11,15 @@ import {
 
 export const templateKeys = NotificationEvents
 
+function getIsoWeekKey(date = new Date()) {
+  const utc = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()))
+  const dayNum = utc.getUTCDay() || 7
+  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum)
+  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1))
+  const weekNo = Math.ceil((((utc - yearStart) / 86400000) + 1) / 7)
+  return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`
+}
+
 function buildEventKey(templateKey, variables) {
   const manuscriptId = variables?.manuscript_id || null
   if (templateKey === NotificationEvents.ACCOUNT_VERIFICATION && variables?.userId) {
@@ -39,9 +48,7 @@ function buildEventKey(templateKey, variables) {
     }
   }
   if (templateKey === NotificationEvents.DRAFT_MANUSCRIPT_REMINDER && manuscriptId) {
-    const now = new Date()
-    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-    return EventKeys.draftReminder(manuscriptId, dateStr)
+    return EventKeys.draftReminder(manuscriptId, getIsoWeekKey(new Date()))
   }
   if (templateKey === NotificationEvents.PUBLICATION_CERTIFICATE && manuscriptId) {
     return EventKeys.publicationCertificate(manuscriptId, variables?.author_id)

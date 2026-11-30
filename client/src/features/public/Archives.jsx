@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { publicService } from '../../services/publicService.js'
+import { resolveVolumeMonthRange } from '../../shared/utils/publicationMonths'
 
 /* ─── Default 2026 Volume 1 Issue 1 Archive Collection ─── */
 const INITIAL_ARCHIVE_DATA = [
@@ -153,6 +154,8 @@ export default function Archives() {
               volume: m.volume || 1,
               issue: m.issue || 1,
               publicationYear: m.publication_year || 2026,
+              publishedMonthFrom: m.published_month_from || '',
+              publishedMonthTo: m.published_month_to || '',
               doi: m.doi || null,
               doiUrl: m.doi_url || (m.doi ? `https://doi.org/${m.doi}` : null),
             }
@@ -184,17 +187,28 @@ export default function Archives() {
           const sortedVolumes = [...volumeMap.entries()].sort((a, b) => b[0] - a[0])
           const dynamicArchive = sortedVolumes.map(([volNum, volData]) => {
             const sortedIssues = [...volData.issues.entries()].sort((a, b) => b[0] - a[0])
+            const allVolArticles = sortedIssues.flatMap(([, arts]) => arts)
+            const volMonthRange = resolveVolumeMonthRange(allVolArticles)
             return {
               id: `vol-${volNum}`,
-              title: `Volume ${volNum} (${volData.year})`,
+              title: volMonthRange
+                ? `Volume ${volNum} (${volMonthRange})`
+                : `Volume ${volNum} (${volData.year})`,
               year: volData.year,
-              meta: `${sortedIssues.length} Issue${sortedIssues.length > 1 ? 's' : ''} Available`,
-              issues: sortedIssues.map(([issNum, articles]) => ({
-                id: `vol-${volNum}-iss-${issNum}`,
-                name: `Issue ${issNum} (${volData.year})`,
-                tag: `Volume ${volNum} Issue ${issNum} · Published · Open Access`,
-                articles,
-              })),
+              meta: volMonthRange
+                ? `${volData.year} · ${sortedIssues.length} Issue${sortedIssues.length > 1 ? 's' : ''} Available`
+                : `${sortedIssues.length} Issue${sortedIssues.length > 1 ? 's' : ''} Available`,
+              issues: sortedIssues.map(([issNum, articles]) => {
+                const issueMonthRange = resolveVolumeMonthRange(articles)
+                return {
+                  id: `vol-${volNum}-iss-${issNum}`,
+                  name: issueMonthRange
+                    ? `Issue ${issNum} (${issueMonthRange} ${volData.year})`
+                    : `Issue ${issNum} (${volData.year})`,
+                  tag: `Volume ${volNum} Issue ${issNum} · Published · Open Access`,
+                  articles,
+                }
+              }),
             }
           })
 
@@ -285,7 +299,7 @@ export default function Archives() {
             }}
           >
             {archiveData.length > 0
-              ? `${archiveData[0].year} Archive Collection · ${archiveData.map(v => v.title.replace(/ \(\d+\)/, '')).join(', ')}`
+              ? `${archiveData[0].year} Archive Collection · ${archiveData.map(v => v.title.replace(/ \([^)]+\)/, '')).join(', ')}`
               : '2026 Archive Collection'
             }
           </div>

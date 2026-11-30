@@ -223,7 +223,7 @@ router.post('/retry-all', authenticate, requireRole('admin'), resendNotification
 router.post('/draft-reminders', authenticate, requireRole('admin'), async (req, res) => {
   const { reminder_after_days, cooldown_days } = req.body || {}
   const result = await processDraftReminders({
-    reminderAfterDays: reminder_after_days || 3,
+    reminderAfterDays: reminder_after_days || 7,
     cooldownDays: cooldown_days || 7,
   })
   res.json(result)
