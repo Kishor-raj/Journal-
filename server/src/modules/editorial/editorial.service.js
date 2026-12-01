@@ -891,9 +891,13 @@ export async function inviteReviewer(manuscriptId, editorId, reviewerId, deadlin
         review_deadline: emailCtx.reviewDeadline,
         invitation_url: emailCtx.invitationUrl,
         manuscript_id: manuscriptId,
+        assignment_id: assignmentId,
+        invitation_id: invitationId,
       })
 
-      if (delivery?.skipped) {
+      if (delivery?.skipped && (delivery.reason === 'already_sent' || delivery.reason === 'already_sending')) {
+        deliveryStatus = delivery.reason === 'already_sent' ? 'sent' : 'queued'
+      } else if (delivery?.skipped) {
         deliveryStatus = 'skipped'
         await recordEmailStatus({
           invitationId,
@@ -985,7 +989,8 @@ export async function resendInvitation(manuscriptId, editorId, assignmentId) {
     }
 
     const invResult = await client.query(
-      `SELECT ri.id, ri.response, ri.expires_at, ri.expires_at - now() > interval '0 seconds' AS unexpired
+      `SELECT ri.id, ri.response, ri.expires_at, ri.resend_count, ri.last_resent_at, ri.email_status,
+              ri.expires_at - now() > interval '0 seconds' AS unexpired
        FROM reviewer_invitations ri
        WHERE ri.assignment_id = $1 AND ri.response IS NULL
        ORDER BY ri.sent_at DESC
@@ -1001,21 +1006,27 @@ export async function resendInvitation(manuscriptId, editorId, assignmentId) {
     const invitation = invResult.rows[0]
     invitationId = invitation.id
 
+    if (invitation.last_resent_at && Date.now() - new Date(invitation.last_resent_at).getTime() < 60 * 1000) {
+      throw new AppError('An invitation was just resent to this reviewer. Please wait a minute before resending again.', 429)
+    }
+
     const token = crypto.randomBytes(32).toString('hex')
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex')
 
-    await client.query(
+    const updatedInvResult = await client.query(
       `UPDATE reviewer_invitations
        SET token_hash = $1,
            email_status = 'pending',
            email_sent_at = NULL,
            email_message_id = NULL,
            email_error = NULL,
-           resend_count = resend_count + 1,
+           resend_count = COALESCE(resend_count, 0) + 1,
            last_resent_at = now()
-       WHERE id = $2`,
+       WHERE id = $2
+       RETURNING resend_count`,
       [tokenHash, invitationId]
     )
+    const newResendCount = updatedInvResult.rows[0]?.resend_count || ((invitation.resend_count || 0) + 1)
 
     const reviewerResult = await client.query(
       'SELECT email FROM users WHERE id = $1',
@@ -1055,9 +1066,15 @@ export async function resendInvitation(manuscriptId, editorId, assignmentId) {
         review_deadline: emailCtx.reviewDeadline,
         invitation_url: emailCtx.invitationUrl,
         manuscript_id: manuscriptId,
+        assignment_id: assignmentId,
+        invitation_id: invitationId,
+        resend_count: newResendCount,
       })
 
-      if (delivery?.skipped) {
+      if (delivery?.skipped && (delivery.reason === 'already_sent' || delivery.reason === 'already_sending')) {
+        delivered = delivery.reason === 'already_sent'
+        finalEmailStatus = delivery.reason === 'already_sent' ? 'sent' : 'pending'
+      } else if (delivery?.skipped) {
         delivered = true
         finalEmailStatus = 'skipped'
         await recordEmailStatus({

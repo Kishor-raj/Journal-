@@ -8,17 +8,96 @@ import { startCrossrefWorker } from '../publications/crossref.worker.js'
 
 const DEFAULT_POLL_INTERVAL_MS = 30 * 1000
 
+export async function recoverStuckSendingEmails() {
+  const result = await pool.query(
+    `UPDATE email_notifications
+     SET status = CASE WHEN attempt_count + 1 >= $1 THEN 'failed' ELSE 'retrying' END,
+         attempt_count = attempt_count + 1,
+         failed_at = now(),
+         last_error = COALESCE(last_error, 'Recovered from stale sending state'),
+         updated_at = now()
+     WHERE status = 'sending'
+       AND updated_at < now() - interval '10 minutes'
+     RETURNING id`,
+    [MAX_RETRY_ATTEMPTS]
+  )
+  if (result.rows.length > 0) {
+    console.warn(`[EMAIL_WORKER] Recovered ${result.rows.length} stale sending notification(s)`)
+  }
+  return result.rows.length
+}
+
+export async function cancelDuplicatePendingNotifications() {
+  const result = await pool.query(
+    `UPDATE email_notifications en
+     SET status = 'cancelled',
+         last_error = COALESCE(en.last_error, 'duplicate of already sent or queued notification'),
+         updated_at = now()
+     WHERE en.status IN ('queued', 'retrying')
+       AND (
+         (
+           en.event_key IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM email_notifications en2
+             WHERE en2.id <> en.id
+               AND en2.event_key = en.event_key
+               AND en2.status = 'sent'
+           )
+         )
+         OR (
+           en.event_key IS NULL
+           AND EXISTS (
+             SELECT 1 FROM email_notifications en2
+             WHERE en2.id <> en.id
+               AND en2.template_key = en.template_key
+               AND LOWER(en2.recipient_email) = LOWER(en.recipient_email)
+               AND en2.manuscript_id IS NOT DISTINCT FROM en.manuscript_id
+               AND en2.status = 'sent'
+               AND en2.sent_at >= en.created_at
+           )
+         )
+         OR (
+           en.event_key IS NULL
+           AND EXISTS (
+             SELECT 1 FROM email_notifications en2
+             WHERE en2.id <> en.id
+               AND en2.template_key = en.template_key
+               AND LOWER(en2.recipient_email) = LOWER(en.recipient_email)
+               AND en2.manuscript_id IS NOT DISTINCT FROM en.manuscript_id
+               AND en2.event_key IS NULL
+               AND en2.status IN ('queued', 'retrying', 'sending')
+               AND (
+                 en2.created_at < en.created_at
+                 OR (en2.created_at = en.created_at AND en2.id::text < en.id::text)
+               )
+           )
+         )
+       )
+     RETURNING en.id`
+  )
+  if (result.rows.length > 0) {
+    console.warn(`[EMAIL_WORKER] Cancelled ${result.rows.length} duplicate pending notification(s)`)
+  }
+  return result.rows.length
+}
+
 export async function processFailedEmails(limit = 25) {
+  await recoverStuckSendingEmails()
+  await cancelDuplicatePendingNotifications()
+
   const result = await pool.query(
     `SELECT *
      FROM email_notifications
-     WHERE status IN ('failed', 'retrying')
+     WHERE status = 'retrying'
        AND attempt_count < $1
-       AND NOT EXISTS (
-         SELECT 1 FROM email_notifications en2
-         WHERE en2.id <> email_notifications.id
-           AND en2.event_key = email_notifications.event_key
-           AND en2.status = 'sent'
+       AND (
+         event_key IS NULL
+         OR NOT EXISTS (
+           SELECT 1 FROM email_notifications en2
+           WHERE en2.id <> email_notifications.id
+             AND en2.event_key = email_notifications.event_key
+             AND en2.status IN ('sent', 'sending')
+         )
        )
      ORDER BY failed_at ASC NULLS LAST, created_at ASC
      LIMIT $2`,
@@ -34,13 +113,38 @@ export async function processFailedEmails(limit = 25) {
         continue
       }
 
-      const delivery = await enqueueNotification(notification.template_key, notification.recipient_user_id, {
-        recipient_email: notification.recipient_email,
-        manuscript_id: notification.manuscript_id,
-        ...(notification.data || {}),
+      const claimRes = await pool.query(
+        `UPDATE email_notifications
+         SET status = 'sending', updated_at = now()
+         WHERE id = $1
+           AND status = 'retrying'
+           AND attempt_count < $2
+           AND (
+             event_key IS NULL
+             OR NOT EXISTS (
+               SELECT 1 FROM email_notifications en2
+               WHERE en2.id <> email_notifications.id
+                 AND en2.event_key = email_notifications.event_key
+                 AND en2.status IN ('sent', 'sending')
+             )
+           )
+         RETURNING *`,
+        [notification.id, MAX_RETRY_ATTEMPTS]
+      )
+      if (claimRes.rows.length === 0) {
+        continue
+      }
+      const claimed = claimRes.rows[0]
+
+      const delivery = await enqueueNotification(claimed.template_key, claimed.recipient_user_id, {
+        ...(claimed.data || {}),
+        recipient_email: claimed.recipient_email,
+        manuscript_id: claimed.manuscript_id,
+        _claimedNotificationId: claimed.id,
+        _eventKey: claimed.event_key || undefined,
       })
 
-      processed.push({ id: notification.id, ...delivery })
+      processed.push({ id: claimed.id, ...delivery })
     } catch (err) {
       console.error(`[EMAIL_WORKER] Retry failed for ${notification.id}:`, err.message)
       processed.push({ id: notification.id, success: false, error: err.message })
@@ -68,28 +172,50 @@ export async function cancelOrphanedNotifications() {
 
 export async function processQueuedEmails(limit = 25) {
   await cancelOrphanedNotifications()
+  await recoverStuckSendingEmails()
+  await cancelDuplicatePendingNotifications()
+
   const result = await pool.query(
-    `SELECT *
-     FROM email_notifications
-     WHERE status = 'queued'
-       AND attempt_count < $1
-     ORDER BY created_at ASC
-     LIMIT $2`,
+    `WITH claimed AS (
+       SELECT id
+       FROM email_notifications
+       WHERE status = 'queued'
+         AND attempt_count < $1
+         AND (
+           event_key IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM email_notifications en2
+             WHERE en2.id <> email_notifications.id
+               AND en2.event_key = email_notifications.event_key
+               AND en2.status IN ('sent', 'sending')
+           )
+         )
+       ORDER BY created_at ASC
+       LIMIT $2
+       FOR UPDATE SKIP LOCKED
+     )
+     UPDATE email_notifications en
+     SET status = 'sending', updated_at = now()
+     FROM claimed
+     WHERE en.id = claimed.id
+     RETURNING en.*`,
     [MAX_RETRY_ATTEMPTS, limit]
   )
 
   const processed = []
-  for (const notification of result.rows) {
+  for (const claimed of result.rows) {
     try {
-      const delivery = await enqueueNotification(notification.template_key, notification.recipient_user_id, {
-        recipient_email: notification.recipient_email,
-        manuscript_id: notification.manuscript_id,
-        ...(notification.data || {}),
+      const delivery = await enqueueNotification(claimed.template_key, claimed.recipient_user_id, {
+        ...(claimed.data || {}),
+        recipient_email: claimed.recipient_email,
+        manuscript_id: claimed.manuscript_id,
+        _claimedNotificationId: claimed.id,
+        _eventKey: claimed.event_key || undefined,
       })
-      processed.push({ id: notification.id, ...delivery })
+      processed.push({ id: claimed.id, ...delivery })
     } catch (err) {
-      console.error(`[EMAIL_WORKER] Queue processing failed for ${notification.id}:`, err.message)
-      processed.push({ id: notification.id, success: false, error: err.message })
+      console.error(`[EMAIL_WORKER] Queue processing failed for ${claimed.id}:`, err.message)
+      processed.push({ id: claimed.id, success: false, error: err.message })
     }
   }
 

@@ -1395,43 +1395,63 @@ export async function rejectApplication(id, { reason, admin_remarks }, adminUser
 }
 
 export async function resendRoleInvitation(id, adminUserId, ip, userAgent) {
-  const grantRes = await pool.query(
-    `SELECT rg.*, ea.full_name, ea.application_number, ea.preferred_role, ea.preferred_editorial_section
-     FROM editorial_role_grants rg
-     JOIN editorial_applications ea ON ea.id = rg.application_id
-     WHERE rg.application_id = $1 AND rg.status = 'PENDING'
-     ORDER BY rg.granted_at DESC LIMIT 1`,
-    [id]
-  )
+  const client = await pool.connect()
+  let grant
+  let newToken
+  let newExpiresAt
+  try {
+    await client.query('BEGIN')
+    const grantRes = await client.query(
+      `SELECT rg.*, ea.full_name, ea.application_number, ea.preferred_role, ea.preferred_editorial_section
+       FROM editorial_role_grants rg
+       JOIN editorial_applications ea ON ea.id = rg.application_id
+       WHERE rg.application_id = $1 AND rg.status = 'PENDING'
+       ORDER BY rg.granted_at DESC LIMIT 1
+       FOR UPDATE OF rg`,
+      [id]
+    )
 
-  const grant = grantRes.rows[0]
-  if (!grant) throw new AppError('No pending invitation grant found for this application.', 404)
+    grant = grantRes.rows[0]
+    if (!grant) throw new AppError('No pending invitation grant found for this application.', 404)
 
-  // Generate fresh token
-  const newToken = crypto.randomBytes(32).toString('hex')
-  const newTokenHash = hashToken(newToken)
-  const newExpiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
+    const lastSentAt = grant.updated_at || grant.granted_at
+    if (lastSentAt && Date.now() - new Date(lastSentAt).getTime() < 60 * 1000) {
+      throw new AppError('An invitation was just sent to this applicant. Please wait a minute before resending.', 429)
+    }
 
-  await pool.query(
-    `UPDATE editorial_role_grants
-     SET invitation_token_hash = $1,
-         token_expires_at = $2,
-         updated_at = now()
-     WHERE id = $3`,
-    [newTokenHash, newExpiresAt, grant.id]
-  )
+    // Generate fresh token
+    newToken = crypto.randomBytes(32).toString('hex')
+    const newTokenHash = hashToken(newToken)
+    newExpiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
 
-  await pool.query(
-    `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, new_values, ip_address, user_agent)
-     VALUES ($1, 'editorial_invitation_resent', 'editorial_role_grants', $2, $3, $4, $5)`,
-    [
-      adminUserId,
-      grant.id,
-      JSON.stringify({ application_id: id, email: grant.email }),
-      ip || null,
-      userAgent || null,
-    ]
-  )
+    await client.query(
+      `UPDATE editorial_role_grants
+       SET invitation_token_hash = $1,
+           token_expires_at = $2,
+           updated_at = now()
+       WHERE id = $3`,
+      [newTokenHash, newExpiresAt, grant.id]
+    )
+
+    await client.query(
+      `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, new_values, ip_address, user_agent)
+       VALUES ($1, 'editorial_invitation_resent', 'editorial_role_grants', $2, $3, $4, $5)`,
+      [
+        adminUserId,
+        grant.id,
+        JSON.stringify({ application_id: id, email: grant.email }),
+        ip || null,
+        userAgent || null,
+      ]
+    )
+
+    await client.query('COMMIT')
+  } catch (err) {
+    await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
+  }
 
   const invitationUrl = buildAppUrl('/register', { invitation: newToken, email: grant.email })
   await sendEditorialRoleInvitationEmail({

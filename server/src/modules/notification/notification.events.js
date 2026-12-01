@@ -44,7 +44,10 @@ export const EventKeys = Object.freeze({
   minorRevision: (manuscriptId) => `manuscript:${manuscriptId}:minor_revision_requested`,
   majorRevision: (manuscriptId) => `manuscript:${manuscriptId}:major_revision_requested`,
   draftReminder: (manuscriptId, dateStr) => `manuscript:${manuscriptId}:draft_reminder:${dateStr}`,
-  reviewerInvitation: (assignmentId, invitationId) => `review-invite:${assignmentId}:${invitationId}`,
+  reviewerInvitation: (assignmentId, invitationId, resendCount = 0) =>
+    Number(resendCount) > 0
+      ? `review-invite:${assignmentId}:${invitationId}:resend:${Number(resendCount)}`
+      : `review-invite:${assignmentId}:${invitationId}`,
   reviewerReminder: (assignmentId) => `review-assignment:${assignmentId}:reminder`,
   reviewSubmitted: (manuscriptId, reviewId) => `review-submitted:${manuscriptId}:${reviewId}`,
   manuscriptWithdrawn: (manuscriptId) => `manuscript:${manuscriptId}:withdrawn`,

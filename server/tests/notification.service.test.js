@@ -12,7 +12,7 @@ vi.mock('../src/modules/email/email.service.js', () => ({
 
 import pool from '../src/config/db.js'
 import { sendEmail } from '../src/modules/email/email.service.js'
-import { enqueueNotification } from '../src/modules/notification/notification.service.js'
+import { enqueueNotification, retryNotification } from '../src/modules/notification/notification.service.js'
 
 const mockTemplate = {
   id: 1,
@@ -193,8 +193,81 @@ describe('enqueueNotification idempotency & retry logic', () => {
       to: 'reviewer@example.com',
       subject: 'Review Invitation: Quantum Machine Learning in Cybersecurity',
       html: expect.stringContaining('Quantum Machine Learning in Cybersecurity'),
+      idempotencyKey: 'review-invite:asg-1:inv-1',
     }))
     expect(result.success).toBe(true)
     expect(result.provider_message_id).toBe('msg_reviewer_inv_123')
+  })
+
+  it('skips in-flight sending notifications to prevent concurrent duplicate sends', async () => {
+    pool.query.mockResolvedValueOnce({ rows: [{ attempt_count: 0 }] }) // attempt lookup
+    pool.query.mockResolvedValueOnce({ rows: [mockTemplate] }) // template
+    pool.query.mockResolvedValueOnce({ rows: [mockUser] }) // user
+    pool.query.mockResolvedValueOnce(happyPool()) // workflow_log
+    pool.query.mockResolvedValueOnce({
+      rows: [{ id: 'notif-inflight', status: 'sending', updated_at: new Date().toISOString() }],
+    })
+
+    const result = await enqueueNotification('submission_received', 'u1', {
+      manuscript_id: 'm1',
+      recipient_email: 'author@example.com',
+    })
+
+    expect(sendEmail).not.toHaveBeenCalled()
+    expect(result.skipped).toBe(true)
+    expect(result.reason).toBe('already_sending')
+  })
+
+  it('skips when atomic insert/claim loses a race condition', async () => {
+    pool.query.mockResolvedValueOnce({ rows: [] }) // attempt lookup
+    pool.query.mockResolvedValueOnce({ rows: [mockTemplate] }) // template
+    pool.query.mockResolvedValueOnce({ rows: [mockUser] }) // user
+    pool.query.mockResolvedValueOnce(happyPool()) // workflow_log
+    pool.query.mockResolvedValueOnce({ rows: [] }) // upsert select -> none
+    pool.query.mockResolvedValueOnce({ rows: [] }) // upsert insert ON CONFLICT WHERE -> lost race (0 rows)
+
+    const result = await enqueueNotification('submission_received', 'u1', {
+      manuscript_id: 'm1',
+      recipient_email: 'author@example.com',
+    })
+
+    expect(sendEmail).not.toHaveBeenCalled()
+    expect(result.skipped).toBe(true)
+    expect(result.reason).toBe('already_sending')
+  })
+
+  it('retryNotification skips notifications already in sending state and updates claimed row in place', async () => {
+    pool.query.mockResolvedValueOnce({
+      rows: [{ id: 'notif-1', status: 'sending', attempt_count: 1 }],
+    })
+
+    const skippedRes = await retryNotification('notif-1')
+    expect(skippedRes.skipped).toBe(true)
+    expect(skippedRes.reason).toBe('already_sending')
+    expect(sendEmail).not.toHaveBeenCalled()
+
+    pool.query.mockReset()
+    pool.query.mockImplementation(() => Promise.resolve({ rows: [] }))
+    pool.query
+      .mockResolvedValueOnce({ rows: [{ id: 'notif-null-key', status: 'retrying', attempt_count: 1, event_key: null, template_key: 'reviewer_invitation', recipient_user_id: 'u2', recipient_email: 'rev@example.com', manuscript_id: 'm1', data: { reviewer_name: 'Dr. Rev', invitation_url: 'https://example.com/inv' } }] }) // SELECT
+      .mockResolvedValueOnce({ rows: [{ id: 'notif-null-key', status: 'sending', attempt_count: 1, event_key: null, template_key: 'reviewer_invitation', recipient_user_id: 'u2', recipient_email: 'rev@example.com', manuscript_id: 'm1', data: { reviewer_name: 'Dr. Rev', invitation_url: 'https://example.com/inv' } }] }) // UPDATE claim
+      .mockResolvedValueOnce({ rows: [mockTemplate] }) // template
+      .mockResolvedValueOnce({ rows: [{ email: 'rev@example.com', first_name: 'Rev' }] }) // user
+      .mockResolvedValueOnce(happyPool()) // workflow_log attempted
+      .mockResolvedValueOnce(happyPool()) // workflow_log sent
+      .mockResolvedValueOnce({ rows: [{ id: 'notif-null-key' }] }) // post-send UPDATE WHERE id = $9
+
+    sendEmail.mockResolvedValueOnce({ success: true, providerMessageId: 'msg-retry-1' })
+
+    const retryRes = await retryNotification('notif-null-key')
+    expect(retryRes.success).toBe(true)
+    expect(sendEmail).toHaveBeenCalledTimes(1)
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({
+      idempotencyKey: 'notif:notif-null-key',
+    }))
+    // Verify post-send update targeted the exact claimed row ID rather than inserting a duplicate
+    const lastQueryCall = pool.query.mock.calls.at(-1)
+    expect(lastQueryCall[0]).toContain('WHERE id = $9')
+    expect(lastQueryCall[1]).toContain('notif-null-key')
   })
 })
