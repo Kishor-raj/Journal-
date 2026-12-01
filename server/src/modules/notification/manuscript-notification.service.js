@@ -201,6 +201,7 @@ export async function sendEditorialAccepted(manuscriptId, decisionId) {
       decision_date: formatDate(decision.decision_date),
       manuscript_url: buildManuscriptUrl(manuscriptId),
       manuscript_id: manuscriptId,
+      decisionId,
     })
 
     return result
@@ -234,6 +235,7 @@ export async function sendEditorialRejected(manuscriptId, decisionId) {
       decision_date: formatDate(decision.decision_date),
       manuscript_url: buildManuscriptUrl(manuscriptId),
       manuscript_id: manuscriptId,
+      decisionId,
     })
 
     return result
@@ -273,6 +275,7 @@ export async function sendMinorRevisionRequested(manuscriptId, decisionId) {
       revision_due_at: formatDate(revReq.due_at),
       revision_url: buildManuscriptUrl(manuscriptId),
       manuscript_id: manuscriptId,
+      decisionId,
     })
 
     return result
@@ -312,6 +315,7 @@ export async function sendMajorRevisionRequested(manuscriptId, decisionId) {
       revision_due_at: formatDate(revReq.due_at),
       revision_url: buildManuscriptUrl(manuscriptId),
       manuscript_id: manuscriptId,
+      decisionId,
     })
 
     return result

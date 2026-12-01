@@ -57,6 +57,8 @@ describe('Event key helpers', () => {
 
   it('builds reviewer invitation keys', () => {
     expect(EventKeys.reviewerInvitation('asg1', 'inv1')).toBe('review-invite:asg1:inv1')
+    expect(EventKeys.reviewerInvitation('asg1', 'inv1', 0)).toBe('review-invite:asg1:inv1')
+    expect(EventKeys.reviewerInvitation('asg1', 'inv1', 2)).toBe('review-invite:asg1:inv1:resend:2')
   })
 })
 

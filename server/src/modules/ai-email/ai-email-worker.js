@@ -383,16 +383,19 @@ export async function runReplyGeneration(emailId, threadId, classification, inte
 }
 
 export async function processOneEvent() {
-  const result = await pool.query(
-    `SELECT id, event_id, event_type, payload FROM email_webhook_events
-     WHERE status = 'pending' ORDER BY received_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED`
-  )
-  if (result.rows.length === 0) return null
-  const event = result.rows[0]
-
   const client = await pool.connect()
+  let event = null
   try {
     await client.query('BEGIN')
+    const result = await client.query(
+      `SELECT id, event_id, event_type, payload FROM email_webhook_events
+       WHERE status = 'pending' ORDER BY received_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED`
+    )
+    if (result.rows.length === 0) {
+      await client.query('COMMIT')
+      return null
+    }
+    event = result.rows[0]
     await client.query(`UPDATE email_webhook_events SET status = 'processing' WHERE id = $1`, [event.id])
 
     await logAiEmailEvent({ workflowName: 'ai_email', eventName: 'webhook_received', status: 'success', payload: { event_id: event.event_id } })
@@ -521,15 +524,19 @@ export async function processOneEvent() {
       reply: replyResult.skipped ? null : { replyId: replyResult.replyId, approvalRequired: replyResult.approvalRequired },
     }
   } catch (err) {
-    console.error(`[AI_EMAIL_WORKER] Processing error for event ${event.event_id} (attempt):`, err.message)
+    console.error(`[AI_EMAIL_WORKER] Processing error for event ${event?.event_id} (attempt):`, err.message)
     try {
-      const p = event.payload
+      const p = event?.payload
       const d = (typeof p?.data === 'object' && p.data !== null) ? p.data : p
       const shape = { payloadKeys: Object.keys(p || {}), dataKeys: typeof d === 'object' && d !== null ? Object.keys(d) : [] }
       console.log(`[AI_EMAIL_WORKER] Payload shape: ${JSON.stringify(shape)}`)
     } catch { /* ignore */ }
     await client.query('ROLLBACK')
     await logAiEmailEvent({ workflowName: 'ai_email', eventName: 'processing_error', status: 'failed', payload: { error: err.message } })
+
+    if (!event) {
+      return { eventId: null, status: 'error', error: err.message }
+    }
 
     const retryResult = await pool.query(
       `SELECT payload->>'retry_count' AS retry_count FROM email_webhook_events WHERE id = $1`, [event.id]

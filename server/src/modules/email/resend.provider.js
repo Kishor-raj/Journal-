@@ -41,7 +41,7 @@ function normalizeProviderError(err, providerResultError) {
   return { errorMessage, isPermanent }
 }
 
-export async function sendViaResend({ to, subject, html, text, replyTo, from, headers }) {
+export async function sendViaResend({ to, subject, html, text, replyTo, from, headers, idempotencyKey }) {
   const client = getClient()
 
   if (!client) {
@@ -54,7 +54,7 @@ export async function sendViaResend({ to, subject, html, text, replyTo, from, he
   }
 
   try {
-    const result = await client.emails.send({
+    const payload = {
       from: from || `${env.EMAIL_FROM_NAME} <${env.EMAIL_FROM_ADDRESS}>`,
       to: Array.isArray(to) ? to : [to],
       subject,
@@ -62,7 +62,11 @@ export async function sendViaResend({ to, subject, html, text, replyTo, from, he
       text: text || undefined,
       ...(replyTo ? { reply_to: replyTo } : {}),
       ...(headers && typeof headers === 'object' ? { headers } : {}),
-    })
+    }
+    const requestOptions = idempotencyKey
+      ? { idempotencyKey: String(idempotencyKey).slice(0, 256) }
+      : undefined
+    const result = await client.emails.send(payload, requestOptions)
 
     if (result?.error) {
       const { errorMessage, isPermanent } = normalizeProviderError(result.error, result.error)

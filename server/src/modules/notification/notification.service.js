@@ -20,13 +20,29 @@ function getIsoWeekKey(date = new Date()) {
   return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`
 }
 
+function sanitizeNotificationVariables(variables = {}) {
+  const clean = {}
+  for (const [key, value] of Object.entries(variables || {})) {
+    if (!key.startsWith('_') && value !== undefined) {
+      clean[key] = value
+    }
+  }
+  return clean
+}
+
 function buildEventKey(templateKey, variables) {
+  if (variables?._eventKey) {
+    return variables._eventKey
+  }
   const manuscriptId = variables?.manuscript_id || null
   if (templateKey === NotificationEvents.ACCOUNT_VERIFICATION && variables?.userId) {
     return EventKeys.verification(variables.userId, variables.attempt || 1)
   }
   if (templateKey === NotificationEvents.PASSWORD_RESET && variables?.userId) {
     return EventKeys.passwordReset(variables.userId, variables.attempt || 1)
+  }
+  if (templateKey === NotificationEvents.PASSWORD_CHANGED && variables?.userId) {
+    return EventKeys.passwordChanged(variables.userId)
   }
   if (templateKey === NotificationEvents.MANUSCRIPT_SUBMITTED && manuscriptId) {
     return EventKeys.submissionReceived(manuscriptId)
@@ -56,60 +72,136 @@ function buildEventKey(templateKey, variables) {
   if (templateKey === NotificationEvents.REVIEWER_INVITATION) {
     const assignmentId = variables?.assignmentId || variables?.assignment_id
     const invitationId = variables?.invitationId || variables?.invitation_id
+    const resendCount = Number(variables?.resend_count ?? variables?.resendCount ?? 0)
     if (assignmentId && invitationId) {
-      return EventKeys.reviewerInvitation(assignmentId, invitationId)
+      return EventKeys.reviewerInvitation(assignmentId, invitationId, resendCount)
     }
     if (invitationId) {
-      return `review-invite:${invitationId}`
+      return resendCount > 0
+        ? `review-invite:${invitationId}:resend:${resendCount}`
+        : `review-invite:${invitationId}`
+    }
+  }
+  if (templateKey === NotificationEvents.REVIEWER_INVITATION_REMINDER) {
+    const assignmentId = variables?.assignmentId || variables?.assignment_id
+    if (assignmentId) {
+      return EventKeys.reviewerReminder(assignmentId)
+    }
+  }
+  if (templateKey === NotificationEvents.REVIEW_SUBMITTED_CONFIRMATION && manuscriptId) {
+    const reviewId = variables?.reviewId || variables?.review_id
+    if (reviewId) {
+      return EventKeys.reviewSubmitted(manuscriptId, reviewId)
+    }
+  }
+  if (templateKey === NotificationEvents.MANUSCRIPT_WITHDRAWAL_CONFIRMATION && manuscriptId) {
+    return EventKeys.manuscriptWithdrawn(manuscriptId)
+  }
+  if (templateKey === NotificationEvents.REVISION_SUBMITTED && manuscriptId) {
+    const revisionId = variables?.revisionId || variables?.revision_id
+    if (revisionId) {
+      return EventKeys.revisionSubmitted(manuscriptId, revisionId)
     }
   }
   return null
 }
 
-async function upsertEmailNotification({ eventKey, templateKey, recipientUserId, recipientEmail, manuscriptId, journalId, data, status, providerMessageId, error, attemptIncrement }) {
+const STALE_SENDING_WINDOW_MS = 5 * 60 * 1000
+
+function isTerminalOrActiveClaim(row) {
+  if (!row) return null
+  if (row.status === NotificationStatus.SENT) return 'already_sent'
+  if (row.status === NotificationStatus.CANCELLED) return 'cancelled'
+  if (row.status === NotificationStatus.SENDING) {
+    const updatedAt = row.updated_at ? new Date(row.updated_at).getTime() : NaN
+    if (!row.updated_at || Number.isNaN(updatedAt) || (Date.now() - updatedAt < STALE_SENDING_WINDOW_MS)) {
+      return 'already_sending'
+    }
+  }
+  return null
+}
+
+async function upsertEmailNotification({ notificationId, eventKey, templateKey, recipientUserId, recipientEmail, manuscriptId, journalId, data, status, providerMessageId, error, attemptIncrement, claim = false }) {
   const now = new Date()
   const sentAt = status === 'sent' ? now : null
-  const failedAt = status === 'failed' ? now : null
+  const failedAt = (status === 'failed' || status === 'retrying') ? now : null
+
+  if (notificationId) {
+    const result = await pool.query(
+      `UPDATE email_notifications
+       SET attempt_count = attempt_count + $1,
+           status = $2,
+           provider_message_id = COALESCE($3, provider_message_id),
+           last_error = $4,
+           sent_at = COALESCE($5, sent_at),
+           failed_at = COALESCE($6, failed_at),
+           data = COALESCE($7, data),
+           updated_at = $8
+       WHERE id = $9
+       RETURNING id`,
+      [attemptIncrement || 0, status, providerMessageId || null, error || null, sentAt, failedAt, data ? JSON.stringify(data) : null, now, notificationId]
+    )
+    return { id: result.rows[0]?.id || notificationId, skipped: false }
+  }
 
   if (eventKey) {
     const existing = await pool.query(
-      `SELECT id, status FROM email_notifications WHERE event_key = $1`,
+      `SELECT id, status, updated_at FROM email_notifications WHERE event_key = $1`,
       [eventKey]
     )
     if (existing.rows.length > 0) {
       const row = existing.rows[0]
-      if (row.status === 'sent') {
-        return { id: row.id, skipped: true }
+      const skipReason = isTerminalOrActiveClaim(row)
+      if (skipReason) {
+        return { id: row.id, skipped: true, reason: skipReason }
       }
+      const whereGuard = claim
+        ? `WHERE id = $9
+             AND status NOT IN ('sent', 'cancelled')
+             AND (status <> 'sending' OR updated_at < now() - interval '5 minutes')`
+        : `WHERE id = $9`
       const result = await pool.query(
         `UPDATE email_notifications
          SET attempt_count = attempt_count + $1,
              status = $2,
              provider_message_id = COALESCE($3, provider_message_id),
              last_error = $4,
-             sent_at = $5,
-             failed_at = $6,
-             updated_at = $7
-         WHERE id = $8
+             sent_at = COALESCE($5, sent_at),
+             failed_at = COALESCE($6, failed_at),
+             data = COALESCE($7, data),
+             updated_at = $8
+         ${whereGuard}
          RETURNING id`,
-        [attemptIncrement || 1, status, providerMessageId || null, error || null, sentAt, failedAt, now, row.id]
+        [attemptIncrement || 0, status, providerMessageId || null, error || null, sentAt, failedAt, data ? JSON.stringify(data) : null, now, row.id]
       )
+      if (claim && result.rows.length === 0) {
+        return { id: row.id, skipped: true, reason: 'already_sending' }
+      }
       return { id: result.rows[0]?.id, skipped: false }
     }
   }
 
+  const conflictClause = eventKey
+    ? `ON CONFLICT (event_key) DO UPDATE
+         SET attempt_count = email_notifications.attempt_count + $9,
+             status = $8,
+             provider_message_id = COALESCE($10, email_notifications.provider_message_id),
+             last_error = $11,
+             sent_at = COALESCE($12, email_notifications.sent_at),
+             failed_at = COALESCE($13, email_notifications.failed_at),
+             data = COALESCE($7, email_notifications.data),
+             updated_at = $14
+         ${claim
+           ? `WHERE email_notifications.status NOT IN ('sent', 'cancelled')
+                AND (email_notifications.status <> 'sending' OR email_notifications.updated_at < now() - interval '5 minutes')`
+           : ''}`
+    : ''
+
   const result = await pool.query(
     `INSERT INTO email_notifications
-       (journal_id, manuscript_id, recipient_user_id, recipient_email, template_key, event_key, data, provider, status, attempt_count, provider_message_id, last_error, sent_at, failed_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'resend', $8, $9, $10, $11, $12, $13)
-     ON CONFLICT (event_key) DO UPDATE
-       SET attempt_count = email_notifications.attempt_count + $9,
-           status = $8,
-           provider_message_id = COALESCE($10, email_notifications.provider_message_id),
-           last_error = $11,
-           sent_at = $12,
-           failed_at = $13,
-           updated_at = $14
+       (journal_id, manuscript_id, recipient_user_id, recipient_email, template_key, event_key, data, provider, status, attempt_count, provider_message_id, last_error, sent_at, failed_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'resend', $8, $9, $10, $11, $12, $13, $14)
+     ${conflictClause}
      RETURNING id`,
     [
       journalId || null,
@@ -120,7 +212,7 @@ async function upsertEmailNotification({ eventKey, templateKey, recipientUserId,
       eventKey,
       data ? JSON.stringify(data) : null,
       status,
-      attemptIncrement || 1,
+      attemptIncrement || 0,
       providerMessageId || null,
       error || null,
       sentAt,
@@ -128,12 +220,17 @@ async function upsertEmailNotification({ eventKey, templateKey, recipientUserId,
       now,
     ]
   )
+  if (claim && eventKey && result.rows.length === 0) {
+    return { id: null, skipped: true, reason: 'already_sending' }
+  }
   return { id: result.rows[0]?.id, skipped: false }
 }
 
 export async function enqueueNotification(templateKey, recipientUserId, variables) {
   let logId = null
+  let activeNotificationId = variables?._claimedNotificationId || null
   const manuscriptId = variables?.manuscript_id || null
+  const safeVariables = sanitizeNotificationVariables(variables)
 
   const writeLog = async (client, { eventName, status, payload, errorMessage }) => {
     try {
@@ -158,10 +255,10 @@ export async function enqueueNotification(templateKey, recipientUserId, variable
     }
   }
 
-const eventKey = buildEventKey(templateKey, variables)
+  const eventKey = buildEventKey(templateKey, variables)
 
   let notificationAttempt = 0
-  if (eventKey) {
+  if (eventKey && !activeNotificationId) {
     const existing = await pool.query(
       `SELECT attempt_count FROM email_notifications WHERE event_key = $1`,
       [eventKey]
@@ -184,6 +281,14 @@ const eventKey = buildEventKey(templateKey, variables)
         status: 'skipped',
         payload: { template_key: templateKey },
       })
+      if (activeNotificationId) {
+        await upsertEmailNotification({
+          notificationId: activeNotificationId,
+          status: NotificationStatus.FAILED,
+          error: 'template_not_found',
+          attemptIncrement: 1,
+        })
+      }
       return { success: false, skipped: true, reason: 'template_not_found' }
     }
 
@@ -197,6 +302,14 @@ const eventKey = buildEventKey(templateKey, variables)
     let recipientEmail = variables?.recipient_email
     if (!recipientEmail) {
       if (recipientResult.rows.length === 0) {
+        if (activeNotificationId) {
+          await upsertEmailNotification({
+            notificationId: activeNotificationId,
+            status: NotificationStatus.FAILED,
+            error: 'recipient_not_found',
+            attemptIncrement: 1,
+          })
+        }
         return { success: false, skipped: true, reason: 'recipient_not_found' }
       }
       recipientEmail = recipientResult.rows[0].email
@@ -214,6 +327,7 @@ const eventKey = buildEventKey(templateKey, variables)
       recipient_email: recipientEmail,
       provider: 'resend',
     }
+    const storedData = { ...safeVariables, ...meta, subject: finalSubject }
 
     await writeLog(pool, {
       eventName: 'email_send_attempted',
@@ -221,19 +335,23 @@ const eventKey = buildEventKey(templateKey, variables)
       payload: { ...meta, subject: finalSubject },
     })
 
-    const upserted = await upsertEmailNotification({
-      eventKey,
-      templateKey,
-      recipientUserId,
-      recipientEmail,
-      manuscriptId,
-      data: { ...meta, subject: finalSubject },
-      status: 'queued',
-      attemptIncrement: 0,
-    })
+    if (!activeNotificationId) {
+      const upserted = await upsertEmailNotification({
+        eventKey,
+        templateKey,
+        recipientUserId,
+        recipientEmail,
+        manuscriptId,
+        data: storedData,
+        status: NotificationStatus.SENDING,
+        attemptIncrement: 0,
+        claim: true,
+      })
 
-    if (upserted.skipped) {
-      return { success: true, skipped: true, reason: 'already_sent', id: upserted.id }
+      if (upserted.skipped) {
+        return { success: true, skipped: true, reason: upserted.reason || 'already_sent', id: upserted.id }
+      }
+      activeNotificationId = upserted.id || null
     }
 
     const delivery = await sendEmail({
@@ -242,6 +360,7 @@ const eventKey = buildEventKey(templateKey, variables)
       html: finalBodyHtml || undefined,
       text: finalBodyText,
       metadata: meta,
+      idempotencyKey: eventKey || (activeNotificationId ? `notif:${activeNotificationId}` : undefined),
     })
 
     if (delivery.skipped) {
@@ -253,11 +372,13 @@ const eventKey = buildEventKey(templateKey, variables)
       logId = logResult.rows[0]?.id
 
       await upsertEmailNotification({
+        notificationId: activeNotificationId,
         eventKey,
         templateKey,
         recipientUserId,
         recipientEmail,
         manuscriptId,
+        data: storedData,
         status: NotificationStatus.SKIPPED,
         error: delivery.reason || 'email_disabled',
         attemptIncrement: 1,
@@ -276,11 +397,13 @@ const eventKey = buildEventKey(templateKey, variables)
       logId = logResult.rows[0]?.id
 
       await upsertEmailNotification({
+        notificationId: activeNotificationId,
         eventKey,
         templateKey,
         recipientUserId,
         recipientEmail,
         manuscriptId,
+        data: storedData,
         status: NotificationStatus.SENT,
         providerMessageId: delivery.providerMessageId,
         attemptIncrement: 1,
@@ -303,11 +426,13 @@ const eventKey = buildEventKey(templateKey, variables)
     logId = logResult.rows[0]?.id
 
     await upsertEmailNotification({
+      notificationId: activeNotificationId,
       eventKey,
       templateKey,
       recipientUserId,
       recipientEmail,
       manuscriptId,
+      data: storedData,
       status: nextStatus,
       error: deliveryError,
       attemptIncrement: 1,
@@ -331,6 +456,7 @@ const eventKey = buildEventKey(templateKey, variables)
     }
     try {
       await upsertEmailNotification({
+        notificationId: activeNotificationId,
         eventKey,
         templateKey,
         recipientUserId,
@@ -595,13 +721,35 @@ export async function retryNotification(notificationId) {
   if (notification.status === 'sent') {
     return { success: true, skipped: true, reason: 'already_sent' }
   }
+  if (notification.status === 'sending') {
+    return { success: true, skipped: true, reason: 'already_sending' }
+  }
+  if (notification.status === 'cancelled') {
+    return { success: true, skipped: true, reason: 'cancelled' }
+  }
   if (notification.attempt_count >= MAX_RETRY_ATTEMPTS) {
     return { success: false, error: 'Max retry attempts reached' }
   }
 
-  return enqueueNotification(notification.template_key, notification.recipient_user_id, {
-    recipient_email: notification.recipient_email,
-    manuscript_id: notification.manuscript_id,
-    ...(notification.data || {}),
+  const claimRes = await pool.query(
+    `UPDATE email_notifications
+     SET status = 'sending', updated_at = now()
+     WHERE id = $1
+       AND status IN ('failed', 'retrying', 'queued')
+       AND attempt_count < $2
+     RETURNING *`,
+    [notificationId, MAX_RETRY_ATTEMPTS]
+  )
+  if (claimRes.rows.length === 0) {
+    return { success: true, skipped: true, reason: 'already_sending' }
+  }
+  const claimed = claimRes.rows[0]
+
+  return enqueueNotification(claimed.template_key, claimed.recipient_user_id, {
+    ...(claimed.data || {}),
+    recipient_email: claimed.recipient_email,
+    manuscript_id: claimed.manuscript_id,
+    _claimedNotificationId: claimed.id,
+    _eventKey: claimed.event_key || undefined,
   })
 }
