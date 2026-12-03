@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext'
 import { getMyProfile, updateMyProfile } from '../../services/userService'
 import FormField from '../../shared/components/FormField'
 import Button from '../../shared/components/Button'
+import { isValidOrcid, normalizeOrcid } from '../../utils/validation'
 
 const styles = {
   container: {
@@ -165,18 +166,35 @@ export default function CompleteProfile() {
     e.preventDefault()
     setError('')
 
-    if (!formData.institution.trim() || !formData.department.trim() || !formData.state.trim() || !formData.country.trim()) {
-      setError('Institute, Department, State, and Country are required to complete your profile.')
+    if (
+      !formData.first_name.trim() ||
+      !formData.last_name.trim() ||
+      !formData.display_name.trim() ||
+      !formData.institution.trim() ||
+      !formData.department.trim() ||
+      !formData.state.trim() ||
+      !formData.country.trim() ||
+      !formData.orcid_id.trim()
+    ) {
+      setError('First name, Last name, Display name, Institute, Department, State, Country, and ORCID iD are required to complete your profile.')
+      return
+    }
+
+    if (!isValidOrcid(formData.orcid_id)) {
+      setError('Please enter a valid ORCID iD (e.g. 0000-0002-1825-0097 or https://orcid.org/0000-0002-1825-0097).')
       return
     }
 
     setSubmitting(true)
     try {
-      await updateMyProfile(formData)
+      await updateMyProfile({
+        ...formData,
+        orcid_id: normalizeOrcid(formData.orcid_id),
+      })
       await refetchUser()
       navigate('/dashboard', { replace: true })
     } catch (err) {
-      setError(err?.response?.data?.error || 'Failed to save profile. Please try again.')
+      setError(err?.response?.data?.error || err?.message || 'Failed to save profile. Please try again.')
     } finally {
       setSubmitting(false)
     }
@@ -321,14 +339,19 @@ export default function CompleteProfile() {
             </FormField>
           </div>
 
-          <FormField label="ORCID ID (optional)">
+          <FormField
+            label="ORCID iD"
+            required
+            helperText="Enter your 16-digit ORCID iD (e.g. 0000-0002-1825-0097 or https://orcid.org/0000-0002-1825-0097)"
+          >
             <input
-                maxLength={100}
+              maxLength={100}
               type="text"
               style={styles.input}
               value={formData.orcid_id}
               onChange={(e) => handleChange('orcid_id', e.target.value)}
               placeholder="0000-0002-1825-0097"
+              required
             />
           </FormField>
 

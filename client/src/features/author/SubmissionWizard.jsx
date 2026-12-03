@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext'
 import FormField from '../../shared/components/FormField'
 import Button from '../../shared/components/Button'
 import FileUpload from '../../shared/components/FileUpload'
+import { isValidEmail } from '../../utils/validation'
 import {
   createDraft,
   getManuscript,
@@ -684,21 +685,22 @@ function StepBasic({ manuscript, onChange, errors }) {
   )
 }
 
-// Step 2: Authors
-function StepAuthors({ manuscript, onChange }) {
-  const { user } = useAuth()
-  const authors = manuscript.authors || []
-  const [email, setEmail] = useState('')
-  const [adding, setAdding] = useState(false)
-  const [emailError, setEmailError] = useState('')
-  const [authorAction, setAuthorAction] = useState(null)
+const MAX_CO_AUTHORS = 10
 
+function splitManuscriptAuthors(authors = [], user = null) {
   const currentUserId = user?.id || user?.uid
   const currentUserEmail = (user?.email || '').toLowerCase().trim()
-  const primaryAuthor = authors.find((a) => a.user_id && currentUserId && a.user_id === currentUserId)
-    || (currentUserEmail ? authors.find((a) => (a.email || '').toLowerCase().trim() === currentUserEmail || (a.profile_email || '').toLowerCase().trim() === currentUserEmail) : null)
-    || authors.find((a) => a.author_order === 1)
-    || authors[0]
+  const primaryAuthor =
+    authors.find((a) => a.user_id && currentUserId && a.user_id === currentUserId) ||
+    (currentUserEmail
+      ? authors.find(
+          (a) =>
+            (a.email || '').toLowerCase().trim() === currentUserEmail ||
+            (a.profile_email || '').toLowerCase().trim() === currentUserEmail
+        )
+      : null) ||
+    authors.find((a) => a.author_order === 1) ||
+    authors[0]
 
   const coAuthors = authors.filter((a) => {
     if (!a) return false
@@ -709,6 +711,29 @@ function StepAuthors({ manuscript, onChange }) {
     return true
   })
 
+  return { primaryAuthor, coAuthors, currentUserEmail }
+}
+
+// Step 2: Authors
+function StepAuthors({
+  manuscript,
+  onChange,
+  coAuthorCount,
+  coAuthorEmails,
+  coAuthorSlotErrors,
+  coAuthorGeneralError,
+  verifyingCoAuthors,
+  onCountChange,
+  onSlotEmailChange,
+  onVerifyAndAdd,
+  onClearCoAuthorErrors,
+}) {
+  const { user } = useAuth()
+  const authors = manuscript.authors || []
+  const [authorAction, setAuthorAction] = useState(null)
+
+  const { primaryAuthor, coAuthors } = splitManuscriptAuthors(authors, user)
+
   const getAuthorName = (author) => {
     const first = author?.profile_first_name || author?.first_name || ''
     const last = author?.profile_last_name || author?.last_name || ''
@@ -717,61 +742,26 @@ function StepAuthors({ manuscript, onChange }) {
 
   const getAuthorField = (author, field) => author?.[`profile_${field}`] || author?.[field] || ''
 
-  const handleAddAuthor = async () => {
-    const normalizedEmail = email.trim().toLowerCase()
-    if (!normalizedEmail) {
-      setEmailError('Enter a co-author email address.')
-      return
-    }
-    const primaryAuthorEmail = (primaryAuthor?.profile_email || primaryAuthor?.email || user?.email || '').toLowerCase().trim()
-    if (normalizedEmail === primaryAuthorEmail || normalizedEmail === currentUserEmail) {
-      setEmailError('You are already listed as the primary author.')
-      return
-    }
-    if (coAuthors.some((a) => (a.profile_email || a.email || '').toLowerCase().trim() === normalizedEmail)) {
-      setEmailError('This co-author has already been added.')
-      return
-    }
-    setEmailError('')
-    setAdding(true)
-    try {
-      const newAuthor = await addAuthor(manuscript.id, { email: normalizedEmail })
-      onChange({
-        ...manuscript,
-        authors: [...authors, { ...newAuthor, contribution_role: '' }],
-      })
-      setEmail('')
-    } catch (err) {
-      setEmailError(err.response?.data?.error || 'Could not add this co-author.')
-    } finally {
-      setAdding(false)
-    }
-  }
-
   const handleRemoveAuthor = async (authorId) => {
     if (!authorId || authorId === primaryAuthor?.id) return
+    const targetAuthor = coAuthors.find((a) => a.id === authorId)
+    const targetEmail = (targetAuthor?.profile_email || targetAuthor?.email || '').toLowerCase().trim()
     setAuthorAction(`remove:${authorId}`)
-    setEmailError('')
+    onClearCoAuthorErrors()
     try {
       await removeAuthor(manuscript.id, authorId)
-      onChange({ ...manuscript, authors: authors.filter((a) => a.id !== authorId) })
+      const nextAuthors = authors.filter((a) => a.id !== authorId)
+      onChange({ ...manuscript, authors: nextAuthors }, { removedCoAuthorEmail: targetEmail })
     } catch (err) {
-      setEmailError(err.response?.data?.error || 'Could not remove this co-author.')
+      onClearCoAuthorErrors(err.response?.data?.error || 'Could not remove this co-author.')
     } finally {
       setAuthorAction(null)
     }
   }
 
-  const handleUpdateAuthor = (authorId, field, value) => {
-    const updated = authors.map((a) =>
-      a.id === authorId ? { ...a, [field]: value } : a
-    )
-    onChange({ ...manuscript, authors: updated })
-  }
-
   const handleSetCorresponding = async (authorId) => {
     setAuthorAction(`corresponding:${authorId}`)
-    setEmailError('')
+    onClearCoAuthorErrors()
     try {
       await updateAuthor(manuscript.id, authorId, { is_corresponding: true })
       onChange({
@@ -779,7 +769,7 @@ function StepAuthors({ manuscript, onChange }) {
         authors: authors.map((a) => ({ ...a, is_corresponding: a.id === authorId })),
       })
     } catch (err) {
-      setEmailError(err.response?.data?.error || 'Could not update the corresponding author.')
+      onClearCoAuthorErrors(err.response?.data?.error || 'Could not update the corresponding author.')
     } finally {
       setAuthorAction(null)
     }
@@ -792,17 +782,37 @@ function StepAuthors({ manuscript, onChange }) {
 
   const avatarColors = ['var(--color-success)', 'var(--color-info, #2E6B9E)', 'var(--color-purple, #7C3AED)']
 
+  const coAuthorEmailSet = new Set(
+    coAuthors.map((a) => (a.profile_email || a.email || '').toLowerCase().trim()).filter(Boolean)
+  )
+
   return (
     <div>
       <h2 style={styles.sectionTitle}>Authors</h2>
-      
+
       <div style={styles.coauthorNotice}>
         <i className="fas fa-info-circle" style={{ marginTop: '2px' }}></i>
         <div>
-          You are automatically added as the primary author. Add co-authors below. Author order determines the published byline.
+          You are automatically added as the primary author. Select the number of co-authors below (1–10) and enter their registered email addresses. Author order determines the published byline.
         </div>
       </div>
-      
+
+      <div style={{ ...styles.alertBanner, ...styles.alertWarning }}>
+        <i className="fas fa-user-check" style={{ marginTop: '2px' }}></i>
+        <div>
+          <strong>Co-Author Account & Profile Check:</strong> Before adding a co-author email, make sure your co-author already has an account on the journal and has completed their profile (including Institution, Department, State, Country, and ORCID iD). If they do not have an account yet, ask them to{' '}
+          <a
+            href="/register"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: 'inherit', fontWeight: 700, textDecoration: 'underline' }}
+          >
+            create an account and complete their profile
+          </a>{' '}
+          first, then add their co-author email here.
+        </div>
+      </div>
+
       {/* Primary Author */}
       <div style={styles.authorChip}>
         <div style={{ ...styles.authorChipAvatar, background: 'var(--color-success)' }}>
@@ -811,11 +821,11 @@ function StepAuthors({ manuscript, onChange }) {
         <div style={styles.authorChipInfo}>
           <div style={styles.authorChipName}>
             {getAuthorName(primaryAuthor) || user?.display_name || user?.email}
-            <span style={{ 
-              fontSize: '11px', 
-              color: 'var(--color-success)', 
-              fontWeight: 600, 
-              marginLeft: '6px' 
+            <span style={{
+              fontSize: '11px',
+              color: 'var(--color-success)',
+              fontWeight: 600,
+              marginLeft: '6px'
             }}>
               {primaryAuthor?.is_corresponding ? 'Corresponding Author' : 'Primary Author'}
             </span>
@@ -825,13 +835,13 @@ function StepAuthors({ manuscript, onChange }) {
           </div>
         </div>
       </div>
-      
+
       {/* Co-Authors */}
       {coAuthors.map((author, index) => (
         <div key={author.id} style={styles.authorChip}>
-          <div style={{ 
-            ...styles.authorChipAvatar, 
-            background: avatarColors[index % avatarColors.length] 
+          <div style={{
+            ...styles.authorChipAvatar,
+            background: avatarColors[index % avatarColors.length]
           }}>
             {getInitials(getAuthorName(author))}
           </div>
@@ -839,11 +849,11 @@ function StepAuthors({ manuscript, onChange }) {
             <div style={styles.authorChipName}>
               {getAuthorName(author)}
               {author.is_corresponding && (
-                <span style={{ 
-                  fontSize: '11px', 
-                  color: 'var(--color-success)', 
-                  fontWeight: 600, 
-                  marginLeft: '6px' 
+                <span style={{
+                  fontSize: '11px',
+                  color: 'var(--color-success)',
+                  fontWeight: 600,
+                  marginLeft: '6px'
                 }}>
                   Corresponding
                 </span>
@@ -855,10 +865,10 @@ function StepAuthors({ manuscript, onChange }) {
           </div>
           {!author.is_corresponding && (
             <button
-              style={{ 
-                background: 'none', 
-                border: 'none', 
-                color: 'var(--color-info, #2E6B9E)', 
+              style={{
+                background: 'none',
+                border: 'none',
+                color: 'var(--color-info, #2E6B9E)',
                 cursor: 'pointer',
                 fontSize: '12px',
                 fontWeight: 600,
@@ -873,10 +883,10 @@ function StepAuthors({ manuscript, onChange }) {
             </button>
           )}
           <button
-            style={{ 
-              background: 'none', 
-              border: 'none', 
-              color: 'var(--color-danger)', 
+            style={{
+              background: 'none',
+              border: 'none',
+              color: 'var(--color-danger)',
               cursor: 'pointer',
               fontSize: '14px',
               padding: '4px',
@@ -884,35 +894,99 @@ function StepAuthors({ manuscript, onChange }) {
             onClick={() => handleRemoveAuthor(author.id)}
             disabled={authorAction !== null}
             type="button"
+            aria-label={`Remove ${getAuthorName(author)}`}
           >
             {authorAction === `remove:${author.id}` ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-times"></i>}
           </button>
         </div>
       ))}
-      
-      {/* Add Co-Author */}
-      <FormField label="Add Co-Author by Email">
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => { setEmail(e.target.value); setEmailError('') }}
-            onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), handleAddAuthor())}
-            placeholder="colleague@university.edu"
-            style={{ ...styles.input, flex: 1 }}
-          />
-          <Button variant="secondary" onClick={handleAddAuthor} loading={adding}>
-            <i className="fas fa-user-plus" style={{ marginRight: '6px' }}></i>
-            Add Co-Author
-          </Button>
+
+      {/* Co-Author Count Selector (0 / 1..10) */}
+      <div style={{ marginTop: '20px' }}>
+        <FormField
+          label="Number of Co-Authors (1 to 10)"
+          helperText={
+            coAuthors.length > 0
+              ? `${coAuthors.length} co-author(s) already linked. To reduce below ${coAuthors.length}, remove co-author(s) using the × button above.`
+              : 'Select how many co-authors contributed to this manuscript (or choose 0 for solo authorship).'
+          }
+        >
+          <select
+            aria-label="Number of Co-Authors"
+            value={coAuthorCount}
+            onChange={(e) => onCountChange(parseInt(e.target.value, 10) || 0)}
+            style={styles.select}
+          >
+            <option value={0} disabled={coAuthors.length > 0}>
+              0 — No co-authors (Solo Author)
+            </option>
+            {Array.from({ length: MAX_CO_AUTHORS }, (_, i) => i + 1).map((n) => (
+              <option key={n} value={n} disabled={n < coAuthors.length}>
+                {n} {n === 1 ? 'Co-Author' : 'Co-Authors'}
+              </option>
+            ))}
+          </select>
+        </FormField>
+      </div>
+
+      {coAuthorGeneralError && (
+        <div style={{ ...styles.alertBanner, ...styles.alertDanger }}>
+          <i className="fas fa-triangle-exclamation" style={{ marginTop: '2px' }}></i>
+          <div>{coAuthorGeneralError}</div>
         </div>
-        {emailError && (
-          <div style={{ ...styles.formHint, color: 'var(--color-danger)', marginTop: '4px' }}>
-            {emailError}
+      )}
+
+      {/* Dynamic Co-Author Email Boxes */}
+      {coAuthorCount > 0 && (
+        <div style={{ marginTop: '12px' }}>
+          {Array.from({ length: coAuthorCount }, (_, idx) => {
+            const val = coAuthorEmails[idx] ?? ''
+            const normalizedVal = val.trim().toLowerCase()
+            const isVerified = Boolean(normalizedVal && coAuthorEmailSet.has(normalizedVal))
+            const slotError = coAuthorSlotErrors[idx] || ''
+
+            return (
+              <FormField
+                key={idx}
+                label={`Co-Author ${idx + 1} Email`}
+                required
+                error={slotError}
+                helperText={isVerified ? 'Verified journal account with completed profile.' : undefined}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', paddingRight: isVerified ? '10px' : 0 }}>
+                  <input
+                    type="email"
+                    required
+                    aria-label={`Co-Author ${idx + 1} Email`}
+                    value={val}
+                    readOnly={isVerified}
+                    onChange={(e) => onSlotEmailChange(idx, e.target.value)}
+                    placeholder={`coauthor${idx + 1}@university.edu`}
+                    style={{
+                      ...styles.input,
+                      border: 'none',
+                      background: isVerified ? 'rgba(43, 122, 75, 0.05)' : 'var(--color-surface)',
+                    }}
+                  />
+                  {isVerified && (
+                    <span style={{ color: 'var(--color-success)', fontSize: '12px', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                      <i className="fas fa-check-circle" style={{ marginRight: '4px' }}></i>
+                      Added
+                    </span>
+                  )}
+                </div>
+              </FormField>
+            )
+          })}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '8px' }}>
+            <Button variant="secondary" onClick={onVerifyAndAdd} loading={verifyingCoAuthors}>
+              <i className="fas fa-user-plus" style={{ marginRight: '6px' }}></i>
+              Verify & Add Co-Authors
+            </Button>
           </div>
-        )}
-      </FormField>
-      
+        </div>
+      )}
     </div>
   )
 }
@@ -1504,6 +1578,7 @@ function StepSubmit({ manuscript, declarations, onDeclarationChange, onSubmit, s
 export default function SubmissionWizard() {
   const { id } = useParams()
   const navigate = useNavigate()
+  const { user } = useAuth()
 
   const [step, setStep] = useState(0)
   const [manuscript, setManuscript] = useState(null)
@@ -1511,6 +1586,11 @@ export default function SubmissionWizard() {
   const [saving, setSaving] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [errors, setErrors] = useState({})
+  const [coAuthorCount, setCoAuthorCount] = useState(0)
+  const [coAuthorEmails, setCoAuthorEmails] = useState([])
+  const [coAuthorSlotErrors, setCoAuthorSlotErrors] = useState({})
+  const [coAuthorGeneralError, setCoAuthorGeneralError] = useState('')
+  const [verifyingCoAuthors, setVerifyingCoAuthors] = useState(false)
   const [declarations, setDeclarations] = useState({
     originality: false,
     ethics: false,
@@ -1518,11 +1598,18 @@ export default function SubmissionWizard() {
     authorship: false,
   })
 
+  const currentUserId = user?.id || user?.uid || ''
+  const currentUserEmail = user?.email || ''
+
   useEffect(() => {
     if (id) {
       getManuscript(id)
         .then((data) => {
           setManuscript(data)
+          const { coAuthors } = splitManuscriptAuthors(data.authors || [], { id: currentUserId, email: currentUserEmail })
+          const clampedCount = Math.min(coAuthors.length, MAX_CO_AUTHORS)
+          setCoAuthorCount(clampedCount)
+          setCoAuthorEmails(coAuthors.slice(0, clampedCount).map((a) => a.profile_email || a.email || ''))
           if (data.current_status && data.current_status !== 'draft') {
             navigate(`/author/manuscripts/${id}`)
           }
@@ -1532,7 +1619,7 @@ export default function SubmissionWizard() {
     } else {
       setLoading(false)
     }
-  }, [id, navigate])
+  }, [id, navigate, currentUserId, currentUserEmail])
 
   useEffect(() => {
     if (!id) {
@@ -1668,8 +1755,126 @@ export default function SubmissionWizard() {
     }
   }
 
+  const handleCoAuthorCountChange = (newCount) => {
+    const { coAuthors } = splitManuscriptAuthors(manuscript?.authors || [], user)
+    const clamped = Math.max(coAuthors.length, Math.min(Math.max(0, newCount), MAX_CO_AUTHORS))
+    setCoAuthorCount(clamped)
+    setCoAuthorEmails((prev) =>
+      Array.from({ length: clamped }, (_, i) => {
+        if (coAuthors[i]) return coAuthors[i].profile_email || coAuthors[i].email || ''
+        return prev[i] ?? ''
+      })
+    )
+    setCoAuthorSlotErrors({})
+    setCoAuthorGeneralError('')
+  }
+
+  const handleCoAuthorSlotEmailChange = (idx, value) => {
+    setCoAuthorEmails((prev) => {
+      const next = [...prev]
+      next[idx] = value
+      return next
+    })
+    setCoAuthorSlotErrors((prev) => {
+      if (!prev[idx]) return prev
+      const next = { ...prev }
+      delete next[idx]
+      return next
+    })
+    setCoAuthorGeneralError('')
+  }
+
+  const verifyAndSyncCoAuthors = async () => {
+    if (coAuthorCount === 0) {
+      setCoAuthorSlotErrors({})
+      setCoAuthorGeneralError('')
+      return true
+    }
+
+    const authors = manuscript?.authors || []
+    const { primaryAuthor, coAuthors, currentUserEmail } = splitManuscriptAuthors(authors, user)
+    const primaryAuthorEmail = (primaryAuthor?.profile_email || primaryAuthor?.email || currentUserEmail || '').toLowerCase().trim()
+    const slotErrors = {}
+    const seenEmails = new Map()
+
+    for (let i = 0; i < coAuthorCount; i++) {
+      const raw = (coAuthorEmails[i] ?? '').trim()
+      const normalized = raw.toLowerCase()
+      if (!raw) {
+        slotErrors[i] = `Please enter Co-Author ${i + 1} email address.`
+        continue
+      }
+      if (!isValidEmail(raw)) {
+        slotErrors[i] = `Please enter a valid email address for Co-Author ${i + 1}.`
+        continue
+      }
+      if (normalized === primaryAuthorEmail || (currentUserEmail && normalized === currentUserEmail)) {
+        slotErrors[i] = 'You are already listed as the primary author.'
+        continue
+      }
+      if (seenEmails.has(normalized)) {
+        slotErrors[i] = `Duplicate email (already entered for Co-Author ${seenEmails.get(normalized) + 1}).`
+        continue
+      }
+      seenEmails.set(normalized, i)
+    }
+
+    if (Object.keys(slotErrors).length > 0) {
+      setCoAuthorSlotErrors(slotErrors)
+      setCoAuthorGeneralError('Please fill in valid, unique email addresses for all selected co-author fields.')
+      return false
+    }
+
+    const existingEmails = new Set(
+      coAuthors.map((a) => (a.profile_email || a.email || '').toLowerCase().trim()).filter(Boolean)
+    )
+    const pendingSlots = []
+    for (let i = 0; i < coAuthorCount; i++) {
+      const normalized = (coAuthorEmails[i] ?? '').trim().toLowerCase()
+      if (!existingEmails.has(normalized)) {
+        pendingSlots.push({ idx: i, email: normalized })
+      }
+    }
+
+    if (pendingSlots.length === 0) {
+      setCoAuthorSlotErrors({})
+      setCoAuthorGeneralError('')
+      return true
+    }
+
+    setVerifyingCoAuthors(true)
+    setCoAuthorGeneralError('')
+    let updatedAuthors = [...authors]
+    const apiErrors = {}
+
+    for (const slot of pendingSlots) {
+      try {
+        const added = await addAuthor(manuscript.id, { email: slot.email })
+        updatedAuthors.push({ ...added, contribution_role: '' })
+      } catch (err) {
+        apiErrors[slot.idx] = err.response?.data?.error || err.message || 'Could not add this co-author.'
+      }
+    }
+
+    setManuscript((prev) => (prev ? { ...prev, authors: updatedAuthors } : prev))
+    setVerifyingCoAuthors(false)
+
+    if (Object.keys(apiErrors).length > 0) {
+      setCoAuthorSlotErrors(apiErrors)
+      setCoAuthorGeneralError('One or more co-authors could not be verified. Check that each co-author has created an account and completed their journal profile.')
+      return false
+    }
+
+    setCoAuthorSlotErrors({})
+    return true
+  }
+
   const handleNext = async () => {
     if (!validateStep()) return
+    if (step === 1) {
+      const synced = await verifyAndSyncCoAuthors()
+      if (!synced) return
+    }
     if (manuscript?.id) {
       await handleSave()
     }
@@ -1691,6 +1896,10 @@ export default function SubmissionWizard() {
       setStep(0)
       return
     }
+    if (!(await verifyAndSyncCoAuthors())) {
+      setStep(1)
+      return
+    }
     if (!validateStep(2)) {
       setStep(2)
       return
@@ -1710,8 +1919,18 @@ export default function SubmissionWizard() {
     }
   }
 
-  const handleManuscriptChange = (updated) => {
+  const handleManuscriptChange = (updated, meta = {}) => {
     setManuscript(updated)
+    if (meta.removedCoAuthorEmail) {
+      const { coAuthors } = splitManuscriptAuthors(updated?.authors || [], user)
+      setCoAuthorEmails((prev) => {
+        const filtered = prev.filter((em) => em.trim().toLowerCase() !== meta.removedCoAuthorEmail)
+        setCoAuthorCount(Math.max(coAuthors.length, filtered.length))
+        return filtered
+      })
+      setCoAuthorSlotErrors({})
+      setCoAuthorGeneralError('')
+    }
   }
 
   if (loading) {
@@ -1767,6 +1986,18 @@ export default function SubmissionWizard() {
             <StepAuthors
               manuscript={manuscript || {}}
               onChange={handleManuscriptChange}
+              coAuthorCount={coAuthorCount}
+              coAuthorEmails={coAuthorEmails}
+              coAuthorSlotErrors={coAuthorSlotErrors}
+              coAuthorGeneralError={coAuthorGeneralError}
+              verifyingCoAuthors={verifyingCoAuthors}
+              onCountChange={handleCoAuthorCountChange}
+              onSlotEmailChange={handleCoAuthorSlotEmailChange}
+              onVerifyAndAdd={verifyAndSyncCoAuthors}
+              onClearCoAuthorErrors={(msg = '') => {
+                setCoAuthorSlotErrors({})
+                setCoAuthorGeneralError(msg)
+              }}
             />
           )}
           {step === 2 && (

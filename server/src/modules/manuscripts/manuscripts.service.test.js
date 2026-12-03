@@ -18,6 +18,7 @@ import {
   getArticleTypes,
   getManuscriptById,
   updateManuscript,
+  addAuthor,
   submitManuscript,
 } from './manuscripts.service.js'
 
@@ -204,5 +205,90 @@ describe('Manuscripts Service — Submission Flow', () => {
       expect.stringContaining('ORDER BY uploaded_at DESC'),
       ['m-1']
     )
+  })
+
+  it('addAuthor rejects unregistered or inactive co-author emails with guidance to create account and complete profile', async () => {
+    fakePool.query
+      .mockResolvedValueOnce({ rows: [{ id: 'm-1', current_status: 'draft', submitted_by: 'u-1' }] })
+      .mockResolvedValueOnce({ rows: [] })
+
+    await expect(addAuthor('m-1', { email: 'missing@uni.edu' }, 'u-1')).rejects.toThrow(
+      /create an account and complete their profile/i
+    )
+  })
+
+  it('addAuthor rejects co-authors whose profile is incomplete (e.g. missing ORCID iD)', async () => {
+    fakePool.query
+      .mockResolvedValueOnce({ rows: [{ id: 'm-1', current_status: 'draft', submitted_by: 'u-1' }] })
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'u-2',
+          email: 'co@uni.edu',
+          account_status: 'active',
+          role_name: 'author',
+          institution: 'MIT',
+          department: 'CS',
+          state: 'MA',
+          country: 'USA',
+          orcid_id: '',
+        }],
+      })
+
+    await expect(addAuthor('m-1', { email: 'co@uni.edu' }, 'u-1')).rejects.toThrow(
+      /has not completed their journal profile/i
+    )
+  })
+
+  it('addAuthor enforces a maximum of 10 co-authors per manuscript and succeeds for valid complete profiles', async () => {
+    fakePool.query
+      .mockResolvedValueOnce({ rows: [{ id: 'm-1', current_status: 'draft', submitted_by: 'u-1' }] })
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'u-2',
+          first_name: 'Jane',
+          last_name: 'Doe',
+          email: 'jane@uni.edu',
+          account_status: 'active',
+          role_name: 'author',
+          institution: 'MIT',
+          department: 'CS',
+          state: 'MA',
+          country: 'USA',
+          orcid_id: '0000-0002-1825-0097',
+        }],
+      })
+      .mockResolvedValueOnce({ rows: [{ cnt: 10 }] })
+
+    await expect(addAuthor('m-1', { email: 'jane@uni.edu' }, 'u-1')).rejects.toThrow(
+      /maximum of 10 co-authors/i
+    )
+
+    fakePool.query
+      .mockResolvedValueOnce({ rows: [{ id: 'm-1', current_status: 'draft', submitted_by: 'u-1' }] })
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'u-2',
+          first_name: 'Jane',
+          last_name: 'Doe',
+          email: 'jane@uni.edu',
+          account_status: 'active',
+          role_name: 'author',
+          institution: 'MIT',
+          department: 'CS',
+          state: 'MA',
+          country: 'USA',
+          orcid_id: '0000-0002-1825-0097',
+        }],
+      })
+      .mockResolvedValueOnce({ rows: [{ cnt: 1 }] })
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rows: [{ max_order: 2 }] })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'ma-2', manuscript_id: 'm-1', user_id: 'u-2', email: 'jane@uni.edu', orcid_id: '0000-0002-1825-0097' }],
+      })
+
+    const created = await addAuthor('m-1', { email: 'jane@uni.edu' }, 'u-1')
+    expect(created.email).toBe('jane@uni.edu')
+    expect(created.orcid_id).toBe('0000-0002-1825-0097')
   })
 })

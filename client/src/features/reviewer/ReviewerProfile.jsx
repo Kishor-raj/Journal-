@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useAuth } from '../../context/AuthContext'
 import { getMyProfile, updateMyProfile, uploadUserProfilePhoto, removeUserProfilePhoto, uploadUserCv } from '../../services/userService'
+import { isValidOrcid, normalizeOrcid } from '../../utils/validation'
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 const S = {
@@ -522,15 +523,31 @@ export default function ReviewerProfile() {
       return
     }
 
+    const requiresOrcid = user?.role !== 'admin' && user?.role !== 'editor'
+    if (requiresOrcid && !form.orcid_id.trim()) {
+      setError('ORCID iD is required.')
+      return
+    }
+    if (form.orcid_id.trim() && !isValidOrcid(form.orcid_id)) {
+      setError('Please enter a valid ORCID iD (e.g. 0000-0002-1825-0097 or https://orcid.org/0000-0002-1825-0097).')
+      return
+    }
+
+    const payload = {
+      ...form,
+      orcid_id: form.orcid_id.trim() ? normalizeOrcid(form.orcid_id) : '',
+    }
+
     setSaving(true)
     try {
-      await updateMyProfile(form)
+      await updateMyProfile(payload)
       await refetchUser()
-      setOriginal(form)
+      setForm(payload)
+      setOriginal(payload)
       setSuccess(true)
       setTimeout(() => setSuccess(false), 4000)
     } catch (err) {
-      setError(err?.message || 'Failed to save profile. Please try again.')
+      setError(err?.response?.data?.error || err?.message || 'Failed to save profile. Please try again.')
     } finally {
       setSaving(false)
     }
@@ -843,7 +860,7 @@ export default function ReviewerProfile() {
             <h2 style={S.cardTitle}>Research Identity</h2>
           </div>
           <div style={S.cardBody}>
-            <Field label="ORCID iD">
+            <Field label="ORCID iD" required={user?.role !== 'admin' && user?.role !== 'editor'}>
               <input
                 maxLength={100}
                 type="text"
@@ -851,6 +868,7 @@ export default function ReviewerProfile() {
                 value={form.orcid_id}
                 onChange={set('orcid_id')}
                 placeholder="0000-0002-1825-0097"
+                required={user?.role !== 'admin' && user?.role !== 'editor'}
               />
             </Field>
 
