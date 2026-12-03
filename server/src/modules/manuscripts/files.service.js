@@ -129,7 +129,7 @@ export function resolveDestroyResourceType(file) {
   return 'raw'
 }
 
-async function destroyCloudinaryAsset(file) {
+export async function destroyCloudinaryAsset(file) {
   const primary = resolveDestroyResourceType(file)
   const fallbacks = ['raw', 'image', 'video'].filter((rt) => rt !== primary)
   const attempts = [primary, ...fallbacks]

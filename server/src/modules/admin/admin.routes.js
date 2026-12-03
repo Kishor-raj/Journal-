@@ -7,6 +7,10 @@ import {
   getAutomatedCrossrefSettings,
   setAutomatedCrossrefEnabled,
 } from '../publications/crossref-config.service.js'
+import {
+  listPublishedDocuments,
+  deletePublishedDocument,
+} from './admin.publications.service.js'
 
 const router = Router()
 
@@ -413,6 +417,21 @@ router.patch('/crossref-settings', authenticate, requireRole('admin'), async (re
   })
 
   res.json(updated)
+})
+
+// ─── Published Documents Management ──────────────────────────────────────────
+
+router.get('/published-documents', authenticate, requireRole('admin'), async (req, res) => {
+  const { page = 1, limit = 20, search = '', year = '', volume = '' } = req.query
+  const data = await listPublishedDocuments({ page, limit, search, year, volume })
+  res.json(data)
+})
+
+router.delete('/published-documents/:id', authenticate, requireRole('admin'), async (req, res) => {
+  const result = await deletePublishedDocument(req.params.id, req.user.uid, {
+    ip: req.ip,
+  })
+  res.json(result)
 })
 
 export default router

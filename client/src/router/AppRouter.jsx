@@ -38,6 +38,7 @@ import EditorialApplicationDetail from '../features/admin/EditorialApplicationDe
 import AuditLogs from '../features/admin/AuditLogs'
 import JournalSettings from '../features/admin/JournalSettings'
 import ContactInquiries from '../features/admin/ContactInquiries'
+import PublishedDocuments from '../features/admin/PublishedDocuments'
 
 import NotificationHistory from '../features/admin/notifications/NotificationHistory'
 import NotificationDetail from '../features/admin/notifications/NotificationDetail'
@@ -127,6 +128,7 @@ function AppRouter() {
         <Route path="/admin" element={<ProtectedRoute allowedRoles={['admin']}><Navigate to="/admin/dashboard" replace /></ProtectedRoute>} />
         <Route path="/admin/dashboard" element={<ProtectedRoute allowedRoles={['admin']}><AdminDashboard /></ProtectedRoute>} />
         <Route path="/admin/users" element={<ProtectedRoute allowedRoles={['admin']}><UserManagement /></ProtectedRoute>} />
+        <Route path="/admin/published-documents" element={<ProtectedRoute allowedRoles={['admin']}><PublishedDocuments /></ProtectedRoute>} />
         <Route path="/admin/editorial-applications" element={<ProtectedRoute allowedRoles={['admin']}><EditorialApplications /></ProtectedRoute>} />
         <Route path="/admin/editorial-applications/:id" element={<ProtectedRoute allowedRoles={['admin']}><EditorialApplicationDetail /></ProtectedRoute>} />
         <Route path="/admin/audit-logs" element={<ProtectedRoute allowedRoles={['admin']}><AuditLogs /></ProtectedRoute>} />

@@ -47,7 +47,8 @@ export function detectLibreOfficeRunner() {
     execSync('flatpak info org.libreoffice.LibreOffice', { stdio: 'pipe' })
     cachedRunner = {
       command: 'flatpak',
-      args: ['run', '--filesystem=/tmp', 'org.libreoffice.LibreOffice'],
+      args: ['run', 'org.libreoffice.LibreOffice'],
+      isFlatpak: true,
     }
     return cachedRunner
   } catch {
@@ -110,6 +111,34 @@ export async function convertDocxToPdf(docxBuffer, options = {}) {
   return withProcessLock(() => executeConvertDocxToPdf(docxBuffer, options))
 }
 
+/**
+ * Resolves a writable scratch workspace outside `/tmp` when running via Flatpak,
+ * because Flatpak isolates `/tmp` per sandbox instance and ignores `--filesystem=/tmp`.
+ */
+async function createConversionWorkDir(runId, isFlatpak) {
+  if (!isFlatpak) {
+    const workDir = path.join(os.tmpdir(), `doc2pdf-${runId}`)
+    await fs.mkdir(path.join(workDir, 'lo-profile'), { recursive: true })
+    return workDir
+  }
+
+  const candidates = [
+    os.homedir() ? path.join(os.homedir(), '.cache', 'journal-doc2pdf', `doc2pdf-${runId}`) : null,
+    path.join('/var/tmp', 'journal-doc2pdf', `doc2pdf-${runId}`),
+  ].filter(Boolean)
+
+  let lastErr = null
+  for (const workDir of candidates) {
+    try {
+      await fs.mkdir(path.join(workDir, 'lo-profile'), { recursive: true })
+      return workDir
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr || new Error('Failed to create Flatpak LibreOffice conversion workspace.')
+}
+
 async function executeConvertDocxToPdf(docxBuffer, options = {}) {
   if (!Buffer.isBuffer(docxBuffer) || docxBuffer.length === 0) {
     throw new Error('Invalid input: DOCX buffer is empty or missing.')
@@ -123,19 +152,21 @@ async function executeConvertDocxToPdf(docxBuffer, options = {}) {
   const timeoutMs = options.timeoutMs || 60000
   const ext = (options.originalExtension || 'docx').replace(/^\./, '').toLowerCase()
   const runId = crypto.randomBytes(8).toString('hex')
-  const workDir = path.join(os.tmpdir(), `doc2pdf-${runId}`)
+  const workDir = await createConversionWorkDir(runId, Boolean(runner.isFlatpak))
   const profileDir = path.join(workDir, 'lo-profile')
   const inputFilePath = path.join(workDir, `input.${ext}`)
-
-  await fs.mkdir(profileDir, { recursive: true })
 
   try {
     await fs.writeFile(inputFilePath, docxBuffer)
 
-    // Build LibreOffice arguments
+    // For Flatpak, insert `--filesystem=<workDir>` between `run` and app ID so LibreOffice can read/write host files
+    const runnerArgs = runner.isFlatpak
+      ? [runner.args[0], `--filesystem=${workDir}`, ...runner.args.slice(1)]
+      : runner.args
+
     // -env:UserInstallation guarantees an isolated profile so concurrent conversions never collide
     const loArgs = [
-      ...runner.args,
+      ...runnerArgs,
       `-env:UserInstallation=file://${profileDir.replace(/\\/g, '/')}`,
       '--headless',
       '--convert-to',
@@ -145,7 +176,7 @@ async function executeConvertDocxToPdf(docxBuffer, options = {}) {
       workDir,
     ]
 
-    await new Promise((resolve, reject) => {
+    const { stderr } = await new Promise((resolve, reject) => {
       execFile(
         runner.command,
         loArgs,
@@ -158,7 +189,7 @@ async function executeConvertDocxToPdf(docxBuffer, options = {}) {
             const safeMsg = stderr ? stderr.toString().trim() : error.message
             return reject(new Error(`DOCX to PDF conversion failed: ${safeMsg}`))
           }
-          resolve({ stdout, stderr })
+          resolve({ stdout: stdout?.toString().trim() || '', stderr: stderr?.toString().trim() || '' })
         }
       )
     })
@@ -170,7 +201,8 @@ async function executeConvertDocxToPdf(docxBuffer, options = {}) {
       .catch(() => false)
 
     if (!pdfExists) {
-      throw new Error('DOCX to PDF conversion failed: expected output PDF was not produced.')
+      const detail = stderr ? ` (${stderr})` : ''
+      throw new Error(`DOCX to PDF conversion failed: expected output PDF was not produced.${detail}`)
     }
 
     const pdfBuffer = await fs.readFile(expectedPdfPath)

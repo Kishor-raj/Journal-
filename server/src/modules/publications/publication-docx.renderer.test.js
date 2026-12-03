@@ -220,10 +220,11 @@ describe('Publication DOCX Renderer (Master Template Engine)', () => {
       expect(docXml).toContain('QUANTUM MACHINE LEARNING IN CYBERSECURITY')
       expect(docXml).toContain('IJIDCR-26-00100')
       expect(docXml).toContain('RESEARCH ARTICLE')
-      expect(docXml).toContain('INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL COMPUTING RESEARCH')
+      expect(docXml).toContain('INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL')
+      expect(docXml).toContain('COMPUTING RESEARCH (IJIDCR)')
 
-      // Journal Title has increased font size sz="26" (13pt, increased from sz="22")
-      expect(docXml).toMatch(/<[^>]*:sz[^>]*:val="26"[\s\S]*?INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL COMPUTING RESEARCH/)
+      // Journal Title has increased font size sz="26" (13pt, increased from sz="22") and clean 2-line split
+      expect(docXml).toMatch(/<[^>]*:sz[^>]*:val="26"[\s\S]*?INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL[\s\S]*?COMPUTING RESEARCH \(IJIDCR\)/)
 
       // Manuscript Title has decreased font size sz="28" (14pt, decreased from 16pt / sz="32")
       expect(docXml).toMatch(/<[^>]*:sz[^>]*:val="28"[\s\S]*?QUANTUM MACHINE LEARNING IN CYBERSECURITY/)

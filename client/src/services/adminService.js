@@ -153,3 +153,20 @@ export function getCrossrefSettings() {
 export function updateCrossrefSettings(data) {
   return apiClient.patch('/admin/crossref-settings', data)
 }
+
+// ─── Published Documents ─────────────────────────────────────────────────────
+
+export function getPublishedDocuments(params = {}) {
+  const query = new URLSearchParams()
+  if (params.page) query.append('page', params.page)
+  if (params.limit) query.append('limit', params.limit)
+  if (params.search && params.search.trim()) query.append('search', params.search.trim())
+  if (params.year && params.year !== 'all') query.append('year', params.year)
+  if (params.volume && params.volume !== 'all') query.append('volume', params.volume)
+  const qs = query.toString()
+  return apiClient.get(`/admin/published-documents${qs ? `?${qs}` : ''}`)
+}
+
+export function deletePublishedDocument(id) {
+  return apiClient.delete(`/admin/published-documents/${id}`)
+}
