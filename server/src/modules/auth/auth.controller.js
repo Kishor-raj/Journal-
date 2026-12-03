@@ -144,6 +144,7 @@ export async function getMe(req, res) {
     state: user.state,
     country: user.country,
     course: user.course,
+    orcid_id: user.orcid_id || null,
     profile_image_url: user.profile_image_url,
     profile_complete: !!profileComplete,
   })

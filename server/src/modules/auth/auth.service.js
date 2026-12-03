@@ -54,7 +54,8 @@ export function isUserProfileComplete(user) {
   const dept = typeof user.department === 'string' ? user.department.trim() : ''
   const state = typeof user.state === 'string' ? user.state.trim() : ''
   const country = typeof user.country === 'string' ? user.country.trim() : ''
-  return Boolean(inst && dept && state && country)
+  const orcid = typeof user.orcid_id === 'string' ? user.orcid_id.trim() : ''
+  return Boolean(inst && dept && state && country && orcid)
 }
 
 export function parseNameParts(fullName = '', academicTitle = '') {
@@ -364,7 +365,7 @@ export async function findSession(tokenHash) {
   const result = await pool.query(
     `SELECT s.*, u.id as uid, u.email, u.first_name, u.last_name, u.display_name,
             u.role_id, u.reviewer_id, u.account_status, u.profile_image_url,
-            u.institution, u.college, u.department, u.state, u.country, u.course,
+            u.institution, u.college, u.department, u.state, u.country, u.course, u.orcid_id,
             COALESCE(r.name, ur.name, 'author') AS role_name,
             ur.name AS account_role_name,
             COALESCE((

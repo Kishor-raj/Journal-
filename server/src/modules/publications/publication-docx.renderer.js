@@ -2121,6 +2121,7 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
     // Replace Title
     if (text.includes('AI-ENABLED SMART CAMPUS')) {
       setParagraphFont(doc, p, EB_GARAMOND)
+      setParagraphColor(doc, p, '000000')
       setParagraphFontSize(doc, p, 28) // 14pt (decreased from 16pt / sz=32 to improve visual hierarchy and line space)
       setParagraphSpacing(doc, p, { before: 360, after: 120, line: 360, lineRule: 'auto' }) // 18pt space between dates block and title
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
@@ -2128,7 +2129,7 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
         setText(doc, runs[0], titleText)
         setRunFont(doc, runs[0], EB_GARAMOND)
         setRunFontSize(doc, runs[0], 28)
-        setRunColor(doc, runs[0], 'C4A24C') // rgb(196, 162, 76) - Manuscript/Category color
+        setRunColor(doc, runs[0], '000000') // Black manuscript title color
         for (let j = 1; j < runs.length; j++) {
           setText(doc, runs[j], '')
         }

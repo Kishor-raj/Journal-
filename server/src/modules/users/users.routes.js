@@ -24,9 +24,11 @@ const PROFILE_FIELD_LIMITS = {
   orcid_id: { label: 'ORCID iD', max: 100 },
 }
 
+const ORCID_CANONICAL_REGEX = /^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/
+
 // Accept both the canonical iD (0000-0002-1825-0097) and pasted URLs
 // (https://orcid.org/0000-0002-1825-0097), storing the canonical form.
-function normalizeOrcid(value) {
+export function normalizeOrcid(value) {
   if (value === undefined || value === null) return null
 
   const trimmed = String(value).trim()
@@ -35,10 +37,10 @@ function normalizeOrcid(value) {
   const withoutUrl = trimmed
     .replace(/^https?:\/\/(?:www\.)?orcid\.org\//i, '')
     .replace(/\s+/g, '')
-  const digits = withoutUrl.replace(/-/g, '')
+  const digits = withoutUrl.replace(/-/g, '').toUpperCase()
 
-  if (/^\d{16}$/.test(digits)) {
-    return digits.replace(/(\d{4})(\d{4})(\d{4})(\d{4})/, '$1-$2-$3-$4')
+  if (/^\d{15}[\dX]$/.test(digits)) {
+    return digits.replace(/(\d{4})(\d{4})(\d{4})(\d{3}[\dX])/, '$1-$2-$3-$4')
   }
 
   return withoutUrl
@@ -235,6 +237,29 @@ router.patch('/me/profile', authenticate, async (req, res) => {
       return res.status(400).json({
         error: `${label} must be ${max} characters or fewer.`,
         field,
+      })
+    }
+  }
+
+  if (orcid_id !== undefined) {
+    if (normalizedOrcid === '') {
+      const roleRes = await pool.query(
+        `SELECT COALESCE(r.name, 'author') AS role_name
+         FROM users u LEFT JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1`,
+        [req.user.uid]
+      )
+      const roleName = roleRes.rows[0]?.role_name || 'author'
+      if (roleName !== 'admin' && roleName !== 'editor') {
+        return res.status(400).json({
+          error: 'ORCID iD is required to complete your academic profile.',
+          field: 'orcid_id',
+        })
+      }
+    } else if (!ORCID_CANONICAL_REGEX.test(normalizedOrcid)) {
+      return res.status(400).json({
+        error: 'ORCID iD format is invalid (expected 0000-0002-1825-0097 or https://orcid.org/0000-0002-1825-0097).',
+        field: 'orcid_id',
       })
     }
   }

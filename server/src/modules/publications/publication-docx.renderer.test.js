@@ -226,8 +226,8 @@ describe('Publication DOCX Renderer (Master Template Engine)', () => {
       // Journal Title has increased font size sz="26" (13pt, increased from sz="22") and clean 2-line split
       expect(docXml).toMatch(/<[^>]*:sz[^>]*:val="26"[\s\S]*?INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL[\s\S]*?COMPUTING RESEARCH \(IJIDCR\)/)
 
-      // Manuscript Title has decreased font size sz="28" (14pt, decreased from 16pt / sz="32")
-      expect(docXml).toMatch(/<[^>]*:sz[^>]*:val="28"[\s\S]*?QUANTUM MACHINE LEARNING IN CYBERSECURITY/)
+      // Manuscript Title has decreased font size sz="28" (14pt, decreased from 16pt / sz="32") and black color (000000)
+      expect(docXml).toMatch(/<[^>]*:color[^>]*:val="000000"[\s\S]*?<[^>]*:sz[^>]*:val="28"[\s\S]*?QUANTUM MACHINE LEARNING IN CYBERSECURITY/)
 
       // Manuscript Title has spacing before to create clear line space between dates block and title
       expect(docXml).toMatch(/<[^>]*:spacing[^>]*:before="360"[\s\S]*?QUANTUM MACHINE LEARNING IN CYBERSECURITY/)

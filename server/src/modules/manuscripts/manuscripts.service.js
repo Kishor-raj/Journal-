@@ -3,6 +3,10 @@ import pool from '../../config/db.js'
 import { AppError } from '../../shared/errors/AppError.js'
 import { sendSubmissionReceived } from '../notification/manuscript-notification.service.js'
 import { generateSubmissionNumber } from './submission-number.service.js'
+import { isUserProfileComplete } from '../auth/auth.service.js'
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const MAX_CO_AUTHORS = 10
 
 function generateShortUuid() {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
@@ -386,26 +390,56 @@ export async function addAuthor(manuscriptId, data, userId) {
   if (!requestedUserId && !requestedEmail) {
     throw new AppError('A registered co-author user ID or email is required', 400)
   }
+  if (!requestedUserId && !EMAIL_REGEX.test(requestedEmail)) {
+    throw new AppError('Please enter a valid co-author email address.', 400)
+  }
 
   const userResult = requestedUserId
     ? await pool.query(
-      `SELECT id, first_name, last_name, display_name, email, institution, college, department, state, country, course, orcid_id
-       FROM users WHERE id = $1 AND account_status = 'active'`,
+      `SELECT u.id, u.first_name, u.last_name, u.display_name, u.email, u.institution, u.college, u.department, u.state, u.country, u.course, u.orcid_id, u.account_status,
+              COALESCE(r.name, 'author') AS role_name
+       FROM users u
+       LEFT JOIN roles r ON r.id = u.role_id
+       WHERE u.id = $1`,
       [requestedUserId]
     )
     : await pool.query(
-      `SELECT id, first_name, last_name, display_name, email, institution, college, department, state, country, course, orcid_id
-       FROM users WHERE LOWER(TRIM(email::text)) = LOWER(TRIM($1)) AND account_status = 'active'`,
+      `SELECT u.id, u.first_name, u.last_name, u.display_name, u.email, u.institution, u.college, u.department, u.state, u.country, u.course, u.orcid_id, u.account_status,
+              COALESCE(r.name, 'author') AS role_name
+       FROM users u
+       LEFT JOIN roles r ON r.id = u.role_id
+       WHERE LOWER(TRIM(u.email::text)) = LOWER(TRIM($1))`,
       [requestedEmail]
     )
 
-  if (userResult.rows.length === 0) {
-    throw new AppError('Co-author must be an existing active user', 404)
+  if (userResult.rows.length === 0 || userResult.rows[0].account_status !== 'active') {
+    throw new AppError(
+      'No active journal account found for this email. Ask your co-author to create an account and complete their profile in the journal first, then add their co-author email.',
+      404
+    )
   }
 
   const coAuthor = userResult.rows[0]
   if (coAuthor.id === manuscriptResult.rows[0].submitted_by) {
     throw new AppError('The submitting author is already the primary author', 400)
+  }
+
+  if (coAuthor.role_name !== 'admin' && coAuthor.role_name !== 'editor' && !isUserProfileComplete(coAuthor)) {
+    throw new AppError(
+      'This co-author has not completed their journal profile (Institution, Department, State, Country, and ORCID iD are required). Ask them to complete their profile first, then add their co-author email.',
+      400
+    )
+  }
+
+  const coAuthorCountResult = await pool.query(
+    `SELECT COUNT(*)::int AS cnt
+     FROM manuscript_authors
+     WHERE manuscript_id = $1
+       AND user_id IS DISTINCT FROM $2`,
+    [manuscriptId, manuscriptResult.rows[0].submitted_by]
+  )
+  if ((coAuthorCountResult.rows[0]?.cnt || 0) >= MAX_CO_AUTHORS) {
+    throw new AppError(`A maximum of ${MAX_CO_AUTHORS} co-authors can be added per manuscript.`, 400)
   }
 
   const duplicateResult = await pool.query(
