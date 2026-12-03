@@ -18,6 +18,16 @@ const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationship
 const WP_NS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
 const A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 const VML_NS = 'urn:schemas-microsoft-com:vml'
+const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
+
+const PRESERVED_MATH_FONTS = new Set([
+  'Cambria Math',
+  'STIXGeneral',
+  'STIX Two Math',
+  'Latin Modern Math',
+  'Asana Math',
+  'Symbol',
+])
 
 /**
  * Formats a Date object or ISO string to standard publication date 'D MMMM YYYY'.
@@ -233,18 +243,60 @@ export function setParagraphFont(doc, pNode, fontName) {
   }
 }
 
+function isInsideMathElement(node) {
+  let cur = node
+  while (cur) {
+    if (cur.nodeType === 1) {
+      const local = (cur.localName || '').toLowerCase()
+      if (local === 'omath' || local === 'omathpara' || cur.namespaceURI === M_NS) {
+        return true
+      }
+    }
+    cur = cur.parentNode
+  }
+  return false
+}
+
+function hasPreservedMathFont(node) {
+  if (!node) return false
+  const rFonts = node.getElementsByTagNameNS(W_NS, 'rFonts')[0]
+  if (!rFonts) return false
+  for (const attr of ['ascii', 'hAnsi', 'cs']) {
+    const val = rFonts.getAttributeNS(W_NS, attr) || rFonts.getAttribute(`w:${attr}`) || rFonts.getAttribute(attr)
+    if (val && PRESERVED_MATH_FONTS.has(val.trim())) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Replaces template body font families with EB Garamond while preserving math fonts (e.g. Cambria Math).
+ */
+export function replaceDocumentFonts(xmlStr, targetFont = EB_GARAMOND) {
+  if (!xmlStr) return xmlStr
+  return xmlStr
+    .replaceAll('Times New Roman', targetFont)
+    .replaceAll('Tw Cen MT', targetFont)
+    .replaceAll('Calibri', targetFont)
+    .replace(/Cambria(?!\s+Math)/g, targetFont)
+}
+
 /**
  * Enforces a global font across all paragraphs and runs throughout
- * the OpenXML document (including titles, headings, body, tables, and footers).
+ * the OpenXML document (including titles, headings, body, tables, and footers),
+ * while preserving Office Math (m:oMath / Cambria Math) fonts.
  */
 export function enforceGlobalFont(doc, fontName = EB_GARAMOND) {
   if (!doc) return
   const paragraphs = Array.from(doc.getElementsByTagNameNS(W_NS, 'p'))
   for (const p of paragraphs) {
+    if (isInsideMathElement(p)) continue
     setParagraphFont(doc, p, fontName)
   }
   const runs = Array.from(doc.getElementsByTagNameNS(W_NS, 'r'))
   for (const r of runs) {
+    if (isInsideMathElement(r) || hasPreservedMathFont(r)) continue
     setRunFont(doc, r, fontName)
   }
 }
@@ -619,12 +671,18 @@ export function isMatchingTitle(text, title) {
 }
 
 /**
- * Checks whether a paragraph or element is empty (no text, no images, no drawings, no tables).
+ * Checks whether a paragraph or element is empty (no visible text, math, images, drawings, or tables).
  */
 export function isElementEmpty(element) {
   if (!element) return true
-  const text = (element.textContent || '').trim()
+  const text = (element.textContent || '').replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, '')
   if (text) return false
+  if (
+    element.getElementsByTagNameNS(M_NS, 'oMath').length > 0 ||
+    element.getElementsByTagNameNS(M_NS, 'oMathPara').length > 0
+  ) {
+    return false
+  }
   const drawings =
     element.getElementsByTagNameNS(WP_NS, 'anchor').length ||
     element.getElementsByTagNameNS(W_NS, 'drawing').length
@@ -637,8 +695,51 @@ export function isElementEmpty(element) {
 }
 
 /**
+ * Scales down oversized embedded images so they fit inside a two-column width
+ * (~212pt = 2,700,000 EMU) and never force large blank column/page jumps.
+ */
+function constrainOversizedDrawings(element) {
+  const MAX_COL_CX = 2700000 // ~212.6pt in EMUs (fits 2-col width cleanly)
+  const MAX_COL_CY = 4800000 // ~378pt in EMUs (max figure height)
+
+  const drawings = Array.from(element.getElementsByTagNameNS(W_NS, 'drawing'))
+  for (const drawing of drawings) {
+    for (const boxTag of ['inline', 'anchor']) {
+      const boxes = Array.from(drawing.getElementsByTagNameNS(WP_NS, boxTag))
+      for (const box of boxes) {
+        if (boxTag === 'anchor') {
+          box.setAttribute('distT', '76200')
+          box.setAttribute('distB', '76200')
+        }
+        const extent = box.getElementsByTagNameNS(WP_NS, 'extent')[0]
+        if (!extent) continue
+        const cx = parseInt(extent.getAttribute('cx') || '0', 10)
+        const cy = parseInt(extent.getAttribute('cy') || '0', 10)
+        if (cx <= 0 || cy <= 0) continue
+
+        const scale = Math.min(1, MAX_COL_CX / cx, MAX_COL_CY / cy)
+        if (scale < 1) {
+          const newCx = Math.round(cx * scale)
+          const newCy = Math.round(cy * scale)
+          extent.setAttribute('cx', String(newCx))
+          extent.setAttribute('cy', String(newCy))
+          const innerExts = Array.from(drawing.getElementsByTagNameNS(A_NS, 'ext'))
+          for (const innerExt of innerExts) {
+            if (innerExt.getAttribute('cx') === String(cx) && innerExt.getAttribute('cy') === String(cy)) {
+              innerExt.setAttribute('cx', String(newCx))
+              innerExt.setAttribute('cy', String(newCy))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
  * Sanitizes author body elements to prevent premature column / page breaks,
- * embedded section breaks, and pageBreakBefore flags that leave empty columns.
+ * embedded section breaks, author keep-chains, oversized images, and pageBreakBefore flags
+ * that leave empty columns or blank page bottoms.
  */
 export function sanitizeAuthorBodyElement(doc, element) {
   if (!element) return
@@ -663,15 +764,24 @@ export function sanitizeAuthorBodyElement(doc, element) {
     if (pb.parentNode) pb.parentNode.removeChild(pb)
   }
 
-  // 3. Strip pageBreakBefore inside pPr
-  const pbBefores = Array.from(element.getElementsByTagNameNS(W_NS, 'pageBreakBefore'))
-  for (const pbb of pbBefores) {
-    if (pbb.parentNode) pbb.parentNode.removeChild(pbb)
+  // 3. Strip pageBreakBefore, suppressAutoHyphens, and inherited keepNext/keepLines chains
+  for (const tag of ['pageBreakBefore', 'suppressAutoHyphens', 'keepNext', 'keepLines']) {
+    const els = Array.from(element.getElementsByTagNameNS(W_NS, tag))
+    for (const el of els) {
+      if (el.parentNode) el.parentNode.removeChild(el)
+    }
   }
 
-  // 4. Sanitize negative paragraph indents to prevent content shifting into margins
-  const pPr = element.getElementsByTagNameNS(W_NS, 'pPr')[0]
-  if (pPr) {
+  // 4. Constrain oversized drawings so figures don't force blank column/page breaks
+  constrainOversizedDrawings(element)
+
+  // 5. Sanitize negative paragraph indents across all paragraphs inside element
+  const pPrList = Array.from(element.getElementsByTagNameNS(W_NS, 'pPr'))
+  if (element.localName === 'p') {
+    const directPPr = Array.from(element.childNodes).find((n) => n.nodeType === 1 && n.localName === 'pPr')
+    if (directPPr && !pPrList.includes(directPPr)) pPrList.unshift(directPPr)
+  }
+  for (const pPr of pPrList) {
     const inds = Array.from(pPr.getElementsByTagNameNS(W_NS, 'ind'))
     for (const ind of inds) {
       const left = parseInt(ind.getAttributeNS(W_NS, 'left') || ind.getAttribute('w:left') || '0', 10)
@@ -744,12 +854,9 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
     // Sanitize element to eliminate stray column/page breaks and embedded sectPr
     sanitizeAuthorBodyElement(authorDoc, child)
 
-    // Skip stray blank lines right at the start of body or consecutive blank lines
-    const empty = isElementEmpty(child)
-    if (empty) {
-      if (bodyElements.length === 0 || isElementEmpty(bodyElements[bodyElements.length - 1])) {
-        continue
-      }
+    // Skip all empty spacer paragraphs so two-column layout flows tightly without blank vertical holes
+    if (isElementEmpty(child)) {
+      continue
     }
 
     // Update image embed references with new rel IDs
@@ -813,15 +920,118 @@ export function normalizeSectionMargins(doc) {
   }
 }
 
+function computeBalancedColumnWidths(colWidths, maxColumnWidthDxa) {
+  const count = colWidths.length
+  if (count === 0) return []
+  const total = colWidths.reduce((sum, w) => sum + (w > 0 ? w : 0), 0)
+  if (total <= 0) {
+    const even = Math.floor(maxColumnWidthDxa / count)
+    return Array.from({ length: count }, () => even)
+  }
+
+  const scaleFactor = total > maxColumnWidthDxa ? maxColumnWidthDxa / total : 1
+  if (scaleFactor === 1) return [...colWidths]
+
+  const minColW = Math.min(550, Math.floor(maxColumnWidthDxa / count))
+  const scaled = colWidths.map((w) => Math.max(minColW, Math.round((w > 0 ? w : total / count) * scaleFactor)))
+
+  // Rebalance excess over maxColumnWidthDxa proportionally from columns wider than minColW
+  let sum = scaled.reduce((a, b) => a + b, 0)
+  if (sum > maxColumnWidthDxa) {
+    let excess = sum - maxColumnWidthDxa
+    const reducibleIndices = scaled
+      .map((w, idx) => ({ idx, slack: Math.max(0, w - minColW) }))
+      .filter((item) => item.slack > 0)
+    const totalSlack = reducibleIndices.reduce((a, b) => a + b.slack, 0)
+    if (totalSlack > 0) {
+      for (const item of reducibleIndices) {
+        const cut = Math.min(item.slack, Math.round((item.slack / totalSlack) * excess))
+        scaled[item.idx] -= cut
+      }
+      sum = scaled.reduce((a, b) => a + b, 0)
+      for (let i = 0; i < scaled.length && sum > maxColumnWidthDxa; i++) {
+        const take = Math.min(scaled[i] - minColW, sum - maxColumnWidthDxa)
+        if (take > 0) {
+          scaled[i] -= take
+          sum -= take
+        }
+      }
+    }
+  }
+  return scaled
+}
+
+function ensureAcademicTableBorders(doc, tblPr, prefix) {
+  let tblBorders = tblPr.getElementsByTagNameNS(W_NS, 'tblBorders')[0]
+  if (!tblBorders) {
+    tblBorders = doc.createElementNS(W_NS, `${prefix}:tblBorders`)
+    tblPr.appendChild(tblBorders)
+  }
+
+  const borderSpecs = {
+    top: { val: 'single', sz: '8', space: '0', color: '1F2937' },
+    bottom: { val: 'single', sz: '8', space: '0', color: '1F2937' },
+    insideH: { val: 'single', sz: '4', space: '0', color: 'D1D5DB' },
+    left: { val: 'none', sz: '0', space: '0', color: 'auto' },
+    right: { val: 'none', sz: '0', space: '0', color: 'auto' },
+    insideV: { val: 'none', sz: '0', space: '0', color: 'auto' },
+  }
+
+  const hasVisibleBorder = Array.from(tblBorders.childNodes).some((n) => {
+    if (n.nodeType !== 1) return false
+    const val = n.getAttributeNS(W_NS, 'val') || n.getAttribute(`${prefix}:val`) || n.getAttribute('val')
+    return val && val !== 'none' && val !== 'nil'
+  })
+
+  if (!hasVisibleBorder) {
+    while (tblBorders.firstChild) tblBorders.removeChild(tblBorders.firstChild)
+    for (const [edge, spec] of Object.entries(borderSpecs)) {
+      const el = doc.createElementNS(W_NS, `${prefix}:${edge}`)
+      el.setAttributeNS(W_NS, `${prefix}:val`, spec.val)
+      el.setAttributeNS(W_NS, `${prefix}:sz`, spec.sz)
+      el.setAttributeNS(W_NS, `${prefix}:space`, spec.space)
+      el.setAttributeNS(W_NS, `${prefix}:color`, spec.color)
+      tblBorders.appendChild(el)
+    }
+  }
+
+  if (!tblPr.getElementsByTagNameNS(W_NS, 'tblCellMar')[0]) {
+    const cellMar = doc.createElementNS(W_NS, `${prefix}:tblCellMar`)
+    for (const [side, val] of [['top', '60'], ['left', '80'], ['bottom', '60'], ['right', '80']]) {
+      const sideEl = doc.createElementNS(W_NS, `${prefix}:${side}`)
+      sideEl.setAttributeNS(W_NS, `${prefix}:w`, val)
+      sideEl.setAttributeNS(W_NS, `${prefix}:type`, 'dxa')
+      cellMar.appendChild(sideEl)
+    }
+    tblPr.appendChild(cellMar)
+  }
+}
+
+function ensureTableRowBreakRules(doc, tbl) {
+  const rows = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tr')).filter((tr) => tr.parentNode === tbl)
+  for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+    const tr = rows[rIdx]
+    const prefix = tr.prefix || 'w'
+    let trPr = tr.getElementsByTagNameNS(W_NS, 'trPr')[0]
+    if (!trPr) {
+      trPr = doc.createElementNS(W_NS, `${prefix}:trPr`)
+      tr.insertBefore(trPr, tr.firstChild)
+    }
+
+    if (!trPr.getElementsByTagNameNS(W_NS, 'cantSplit')[0]) {
+      trPr.appendChild(doc.createElementNS(W_NS, `${prefix}:cantSplit`))
+    }
+
+    if (rIdx === 0 && rows.length >= 2 && !trPr.getElementsByTagNameNS(W_NS, 'tblHeader')[0]) {
+      trPr.appendChild(doc.createElementNS(W_NS, `${prefix}:tblHeader`))
+    }
+  }
+}
+
 /**
- * Sanitizes and fits all tables to ensure they never bleed outside the margins.
- * Specifically:
- * 1. Removes floating table positioning (<w:tblpPr>) which causes tables to jump outside margins.
- * 2. Neutralizes negative table indents (<w:tblInd w:w="<0"/>) by resetting to 0.
- * 3. Enforces left alignment (<w:jc w:val="left"/>) so tables align with the column left margin.
- * 4. Scales oversized table columns (<w:gridCol>) and cells (<w:tcW>) so total width fits MAX_COLUMN_WIDTH (4950 dxa).
- * 5. Removes <w:noWrap> on cells and sets fixed table layout to prevent LibreOffice table expansion.
- * 6. Compacts cell font size if table is scaled, ensuring clear readability inside 2-column boundaries.
+ * Sanitizes and fits all tables to ensure they never bleed outside the margins,
+ * use clean academic borders, repeat header rows across page breaks, keep rows intact,
+ * and left-align narrow table cells to avoid justification rivers.
  */
 export function sanitizeAndFitTables(doc, maxColumnWidthDxa = 4950) {
   const tables = Array.from(doc.getElementsByTagNameNS(W_NS, 'tbl'))
@@ -864,7 +1074,7 @@ export function sanitizeAndFitTables(doc, maxColumnWidthDxa = 4950) {
       tblPr.appendChild(tblInd)
     }
 
-    // 5. Measure gridCol widths
+    // 5. Measure and rebalance gridCol widths
     const tblGrid = tbl.getElementsByTagNameNS(W_NS, 'tblGrid')[0]
     const gridCols = tblGrid ? Array.from(tblGrid.getElementsByTagNameNS(W_NS, 'gridCol')) : []
     let totalGridWidth = 0
@@ -883,15 +1093,13 @@ export function sanitizeAndFitTables(doc, maxColumnWidthDxa = 4950) {
 
     const shouldScale = effectiveTotalWidth > maxColumnWidthDxa
     const scaleFactor = shouldScale ? maxColumnWidthDxa / effectiveTotalWidth : 1
+    const balancedColWidths = shouldScale ? computeBalancedColumnWidths(colWidths, maxColumnWidthDxa) : colWidths
 
     if (shouldScale) {
-      // Scale gridCol
       for (let c = 0; c < gridCols.length; c++) {
-        const newW = Math.max(150, Math.round(colWidths[c] * scaleFactor))
-        gridCols[c].setAttributeNS(W_NS, `${prefix}:w`, String(newW))
+        gridCols[c].setAttributeNS(W_NS, `${prefix}:w`, String(balancedColWidths[c]))
       }
 
-      // Set tblW to maxColumnWidthDxa
       if (!tblW) {
         tblW = doc.createElementNS(W_NS, `${prefix}:tblW`)
         tblPr.appendChild(tblW)
@@ -900,48 +1108,83 @@ export function sanitizeAndFitTables(doc, maxColumnWidthDxa = 4950) {
       tblW.setAttributeNS(W_NS, `${prefix}:type`, 'dxa')
     }
 
-    // Sanitize cells in all rows
-    const cells = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tc'))
-    for (const tc of cells) {
-      const tcPr = tc.getElementsByTagNameNS(W_NS, 'tcPr')[0]
-      if (tcPr) {
-        // If table was scaled, scale tcW
-        if (shouldScale) {
-          const tcW = tcPr.getElementsByTagNameNS(W_NS, 'tcW')[0]
-          if (tcW) {
-            const curW = parseInt(tcW.getAttributeNS(W_NS, 'w') || tcW.getAttribute(`${prefix}:w`) || '0', 10)
-            if (curW > 0) {
-              const scaledW = Math.max(150, Math.round(curW * scaleFactor))
-              tcW.setAttributeNS(W_NS, `${prefix}:w`, String(scaledW))
-              tcW.setAttributeNS(W_NS, `${prefix}:type`, 'dxa')
-            }
-          }
-        }
-        // Remove noWrap so text wraps inside narrow columns
-        const noWraps = Array.from(tcPr.getElementsByTagNameNS(W_NS, 'noWrap'))
-        for (const nw of noWraps) {
-          tcPr.removeChild(nw)
-        }
-      }
+    // 6. Academic table borders, header repeat, and cantSplit rows
+    ensureAcademicTableBorders(doc, tblPr, prefix)
+    ensureTableRowBreakRules(doc, tbl)
 
-      // If table is wide and scaled down, ensure text inside cells wraps and has compact font
-      if (shouldScale && gridCols.length >= 4) {
-        const runs = Array.from(tc.getElementsByTagNameNS(W_NS, 'r'))
-        for (const r of runs) {
-          const rPr = r.getElementsByTagNameNS(W_NS, 'rPr')[0]
-          if (rPr) {
-            const sz = rPr.getElementsByTagNameNS(W_NS, 'sz')[0]
-            if (sz) {
-              const szVal = parseInt(sz.getAttributeNS(W_NS, 'val') || sz.getAttribute(`${prefix}:val`) || '20', 10)
-              if (szVal > 15) {
-                sz.setAttributeNS(W_NS, `${prefix}:val`, '15')
+    // 7. Sanitize cells in all rows
+    const rows = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tr')).filter((tr) => tr.parentNode === tbl)
+    for (const tr of rows) {
+      const rowCells = Array.from(tr.getElementsByTagNameNS(W_NS, 'tc')).filter((tc) => tc.parentNode === tr)
+      let colCursor = 0
+      for (const tc of rowCells) {
+        const tcPr = tc.getElementsByTagNameNS(W_NS, 'tcPr')[0]
+        let span = 1
+        if (tcPr) {
+          const gridSpan = tcPr.getElementsByTagNameNS(W_NS, 'gridSpan')[0]
+          if (gridSpan) {
+            span = Math.max(1, parseInt(gridSpan.getAttributeNS(W_NS, 'val') || gridSpan.getAttribute(`${prefix}:val`) || '1', 10) || 1)
+          }
+
+          if (shouldScale) {
+            const tcW = tcPr.getElementsByTagNameNS(W_NS, 'tcW')[0]
+            if (tcW) {
+              const spanWidth = balancedColWidths.slice(colCursor, colCursor + span).reduce((a, b) => a + b, 0)
+              const curW = parseInt(tcW.getAttributeNS(W_NS, 'w') || tcW.getAttribute(`${prefix}:w`) || '0', 10)
+              const targetW = spanWidth > 0 ? spanWidth : Math.max(300, Math.round(curW * scaleFactor))
+              if (curW > 0 || spanWidth > 0) {
+                tcW.setAttributeNS(W_NS, `${prefix}:w`, String(targetW))
+                tcW.setAttributeNS(W_NS, `${prefix}:type`, 'dxa')
               }
             }
-            const szCs = rPr.getElementsByTagNameNS(W_NS, 'szCs')[0]
-            if (szCs) {
-              const szCsVal = parseInt(szCs.getAttributeNS(W_NS, 'val') || szCs.getAttribute(`${prefix}:val`) || '20', 10)
-              if (szCsVal > 15) {
-                szCs.setAttributeNS(W_NS, `${prefix}:val`, '15')
+          }
+
+          // Remove noWrap so text wraps cleanly inside narrow columns
+          const noWraps = Array.from(tcPr.getElementsByTagNameNS(W_NS, 'noWrap'))
+          for (const nw of noWraps) {
+            tcPr.removeChild(nw)
+          }
+        }
+        colCursor += span
+
+        // Switch justified table cell paragraphs to left-aligned to prevent spacing rivers
+        const cellParagraphs = Array.from(tc.getElementsByTagNameNS(W_NS, 'p'))
+        for (const cp of cellParagraphs) {
+          const cpPrefix = cp.prefix || prefix
+          let cpPr = cp.getElementsByTagNameNS(W_NS, 'pPr')[0]
+          if (!cpPr) {
+            cpPr = doc.createElementNS(W_NS, `${cpPrefix}:pPr`)
+            cp.insertBefore(cpPr, cp.firstChild)
+          }
+          let cpJc = cpPr.getElementsByTagNameNS(W_NS, 'jc')[0]
+          const curJc = cpJc ? (cpJc.getAttributeNS(W_NS, 'val') || cpJc.getAttribute(`${cpPrefix}:val`)) : null
+          if (!cpJc || curJc === 'both' || curJc === 'distribute') {
+            if (!cpJc) {
+              cpJc = doc.createElementNS(W_NS, `${cpPrefix}:jc`)
+              cpPr.appendChild(cpJc)
+            }
+            cpJc.setAttributeNS(W_NS, `${cpPrefix}:val`, 'left')
+          }
+        }
+
+        if (shouldScale && gridCols.length >= 4) {
+          const runs = Array.from(tc.getElementsByTagNameNS(W_NS, 'r'))
+          for (const r of runs) {
+            const rPr = r.getElementsByTagNameNS(W_NS, 'rPr')[0]
+            if (rPr) {
+              const sz = rPr.getElementsByTagNameNS(W_NS, 'sz')[0]
+              if (sz) {
+                const szVal = parseInt(sz.getAttributeNS(W_NS, 'val') || sz.getAttribute(`${prefix}:val`) || '20', 10)
+                if (szVal > 15) {
+                  sz.setAttributeNS(W_NS, `${prefix}:val`, '15')
+                }
+              }
+              const szCs = rPr.getElementsByTagNameNS(W_NS, 'szCs')[0]
+              if (szCs) {
+                const szCsVal = parseInt(szCs.getAttributeNS(W_NS, 'val') || szCs.getAttribute(`${prefix}:val`) || '20', 10)
+                if (szCsVal > 15) {
+                  szCs.setAttributeNS(W_NS, `${prefix}:val`, '15')
+                }
               }
             }
           }
@@ -1237,6 +1480,431 @@ export function updateFooter(footerDoc) {
   }
 }
 
+function ensureParagraphKeep(doc, pNode, { keepNext = false, keepLines = false } = {}) {
+  if (!pNode || (!keepNext && !keepLines)) return
+  const prefix = pNode.prefix || doc.documentElement?.prefix || 'w'
+  let pPr = pNode.getElementsByTagNameNS(W_NS, 'pPr')[0]
+  if (!pPr) {
+    pPr = doc.createElementNS(W_NS, `${prefix}:pPr`)
+    pNode.insertBefore(pPr, pNode.firstChild)
+  }
+  if (keepNext && !pPr.getElementsByTagNameNS(W_NS, 'keepNext')[0]) {
+    pPr.appendChild(doc.createElementNS(W_NS, `${prefix}:keepNext`))
+  }
+  if (keepLines && !pPr.getElementsByTagNameNS(W_NS, 'keepLines')[0]) {
+    pPr.appendChild(doc.createElementNS(W_NS, `${prefix}:keepLines`))
+  }
+}
+
+function isParagraphMostlyBold(pNode) {
+  const runs = Array.from(pNode.getElementsByTagNameNS(W_NS, 'r')).filter((r) => (r.textContent || '').trim().length > 0)
+  if (runs.length === 0) return false
+  return runs.every((r) => {
+    const rPr = r.getElementsByTagNameNS(W_NS, 'rPr')[0]
+    if (!rPr) return false
+    const b = rPr.getElementsByTagNameNS(W_NS, 'b')[0]
+    if (!b) return false
+    const val = b.getAttributeNS(W_NS, 'val') || b.getAttribute(`${b.prefix || 'w'}:val`)
+    return val !== '0' && val !== 'false'
+  })
+}
+
+function isHeadingParagraph(pNode) {
+  if (!pNode) return false
+  const pStyle = pNode.getElementsByTagNameNS(W_NS, 'pStyle')[0]
+  const styleVal = pStyle
+    ? (pStyle.getAttributeNS(W_NS, 'val') || pStyle.getAttribute(`${pStyle.prefix || 'w'}:val`) || pStyle.getAttribute('val') || '')
+    : ''
+  if (/^Heading[1-9]|^Title$|^Subtitle$|^Section/i.test(styleVal)) {
+    return true
+  }
+  const text = (pNode.textContent || '').trim()
+  if (!text || text.length > 140) return false
+  if (/\b(?:doi:|https?:\/\/|pp\.|vol\.|\(\d{4}\))/i.test(text)) return false
+
+  const wordCount = text.split(/\s+/).length
+  const endsWithSentencePunct = /[.;?!]$/.test(text)
+  const mostlyBold = isParagraphMostlyBold(pNode)
+
+  if (/^Algorithm\s+\d+\b/i.test(text)) return true
+  if (/^(?:abstract|introduction|background|related work|methodology|methods|materials and methods|experimental setup|results|results and discussion|discussion|conclusion|conclusions|references|bibliography|acknowledg(?:e)?ments|conflict of interest|ethics statement|data and code availability|funding|author contributions|future work|appendix(?:\s+[A-Z0-9]+)?)$/i.test(text)) {
+    return true
+  }
+
+  // Numbered headings: require trailing dot on Roman numerals (e.g. "II. Related Work")
+  // and exclude multi-word non-bold sentence prose ending in punctuation (e.g. "1. The model was trained...")
+  const matchesNumbered =
+    /^(?:(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)\.\s+[A-Z]|\d+(?:\.\d+)+\.?\s+[A-Za-z]|\d+\.?\s+[A-Z])/.test(text)
+  if (!matchesNumbered) return false
+  if (endsWithSentencePunct && wordCount >= 6 && !mostlyBold) return false
+  return wordCount <= 12 || mostlyBold
+}
+
+/**
+ * Ensures <w:pPr> exists on a paragraph node and returns it.
+ */
+function ensureParagraphPr(doc, pNode) {
+  const prefix = pNode.prefix || 'w'
+  let pPr = null
+  for (let i = 0; i < pNode.childNodes.length; i++) {
+    const child = pNode.childNodes[i]
+    if (child.nodeType === 1 && child.localName === 'pPr' && child.namespaceURI === W_NS) {
+      pPr = child
+      break
+    }
+  }
+  if (!pPr) {
+    pPr = doc.createElementNS(W_NS, `${prefix}:pPr`)
+    pNode.insertBefore(pPr, pNode.firstChild)
+  }
+  return pPr
+}
+
+/**
+ * Inserts a child property element into <w:pPr> before <w:rPr>/<w:sectPr> to preserve OOXML schema order.
+ */
+function insertIntoParagraphPr(pPr, el) {
+  let anchor = null
+  for (let i = 0; i < pPr.childNodes.length; i++) {
+    const child = pPr.childNodes[i]
+    if (
+      child.nodeType === 1 &&
+      child.namespaceURI === W_NS &&
+      (child.localName === 'rPr' || child.localName === 'sectPr')
+    ) {
+      anchor = child
+      break
+    }
+  }
+  if (anchor) {
+    pPr.insertBefore(el, anchor)
+  } else {
+    pPr.appendChild(el)
+  }
+}
+
+/**
+ * Forces paragraph justification (<w:jc w:val="..."/>).
+ */
+function setParagraphJustification(doc, pNode, val) {
+  const pPr = ensureParagraphPr(doc, pNode)
+  const prefix = pPr.prefix || pNode.prefix || 'w'
+  let jc = pPr.getElementsByTagNameNS(W_NS, 'jc')[0]
+  if (!jc) {
+    jc = doc.createElementNS(W_NS, `${prefix}:jc`)
+    insertIntoParagraphPr(pPr, jc)
+  }
+  jc.setAttributeNS(W_NS, `${prefix}:val`, val)
+}
+
+/**
+ * Suppresses automatic hyphenation on a paragraph (<w:suppressAutoHyphens/>).
+ */
+function setParagraphSuppressAutoHyphens(doc, pNode) {
+  const pPr = ensureParagraphPr(doc, pNode)
+  const prefix = pPr.prefix || pNode.prefix || 'w'
+  let el = pPr.getElementsByTagNameNS(W_NS, 'suppressAutoHyphens')[0]
+  if (!el) {
+    el = doc.createElementNS(W_NS, `${prefix}:suppressAutoHyphens`)
+    insertIntoParagraphPr(pPr, el)
+  }
+  el.setAttributeNS(W_NS, `${prefix}:val`, '1')
+}
+
+function isInsideMathNode(node) {
+  let curr = node?.parentNode
+  while (curr) {
+    if (curr.nodeType === 1 && (curr.localName === 'oMath' || curr.localName === 'oMathPara')) {
+      return true
+    }
+    curr = curr.parentNode
+  }
+  return false
+}
+
+function isInsideTableCell(node) {
+  let curr = node?.parentNode
+  while (curr) {
+    if (curr.nodeType === 1 && curr.localName === 'tc' && curr.namespaceURI === W_NS) {
+      return true
+    }
+    curr = curr.parentNode
+  }
+  return false
+}
+
+function isDisplayMathOnlyParagraph(pNode) {
+  if (pNode.getElementsByTagNameNS(M_NS, 'oMathPara').length > 0) return true
+  if (pNode.getElementsByTagNameNS(M_NS, 'oMath').length === 0) return false
+  const plainRuns = Array.from(pNode.getElementsByTagNameNS(W_NS, 'r')).filter(
+    (r) => !isInsideMathNode(r) && (r.textContent || '').trim().length > 0
+  )
+  return plainRuns.length === 0
+}
+
+/**
+ * Clamps excessive spacing from imported author documents so pages fill densely without vertical gaps.
+ */
+function normalizeImportedParagraphSpacing(doc, pNode, isHeading) {
+  const pPr = ensureParagraphPr(doc, pNode)
+  const prefix = pPr.prefix || pNode.prefix || 'w'
+  let spacing = pPr.getElementsByTagNameNS(W_NS, 'spacing')[0]
+  if (!spacing) {
+    spacing = doc.createElementNS(W_NS, `${prefix}:spacing`)
+    insertIntoParagraphPr(pPr, spacing)
+  }
+
+  for (const autoAttr of ['beforeAutospacing', 'afterAutospacing']) {
+    spacing.removeAttributeNS(W_NS, autoAttr)
+    spacing.removeAttribute(`${prefix}:${autoAttr}`)
+    spacing.removeAttribute(autoAttr)
+  }
+
+  const maxBefore = isHeading ? 180 : 60
+  const maxAfter = isHeading ? 80 : 120
+  const before = parseInt(spacing.getAttributeNS(W_NS, 'before') || spacing.getAttribute(`${prefix}:before`) || '', 10)
+  const after = parseInt(spacing.getAttributeNS(W_NS, 'after') || spacing.getAttribute(`${prefix}:after`) || '', 10)
+  if (isNaN(before) || before > maxBefore) {
+    spacing.setAttributeNS(W_NS, `${prefix}:before`, String(isHeading ? 140 : 0))
+  }
+  if (isNaN(after) || after > maxAfter) {
+    spacing.setAttributeNS(W_NS, `${prefix}:after`, String(isHeading ? 60 : 100))
+  }
+
+  const lineRule = spacing.getAttributeNS(W_NS, 'lineRule') || spacing.getAttribute(`${prefix}:lineRule`) || 'auto'
+  const line = parseInt(spacing.getAttributeNS(W_NS, 'line') || spacing.getAttribute(`${prefix}:line`) || '240', 10)
+  if ((lineRule === 'auto' || !lineRule) && (!isNaN(line) && line > 276)) {
+    spacing.setAttributeNS(W_NS, `${prefix}:line`, '252')
+    spacing.setAttributeNS(W_NS, `${prefix}:lineRule`, 'auto')
+  }
+}
+
+/**
+ * Strips trailing soft breaks (<w:br/>) at the end of a paragraph that otherwise cause
+ * LibreOffice to leave the last non-empty line left-aligned instead of flowing cleanly.
+ */
+function stripTrailingSoftBreaks(pNode) {
+  const runs = Array.from(pNode.getElementsByTagNameNS(W_NS, 'r'))
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const r = runs[i]
+    const children = Array.from(r.childNodes).filter((n) => n.nodeType === 1 && n.localName !== 'rPr')
+    for (let j = children.length - 1; j >= 0; j--) {
+      const ch = children[j]
+      if (ch.localName === 'br') {
+        const type = ch.getAttributeNS(W_NS, 'type') || ch.getAttribute('w:type')
+        if (!type || type === 'textWrapping') {
+          r.removeChild(ch)
+          continue
+        }
+      }
+      if (ch.localName === 't' && !(ch.textContent || '').trim()) continue
+      return
+    }
+  }
+}
+
+/**
+ * Normalizes typography across imported manuscript body nodes:
+ * - Inner topic headings -> 11pt (sz="22"), left-justified, no auto-hyphenation
+ * - Body prose paragraphs (outside table cells / figures / display math) -> 10pt (sz="20"), justified ("both")
+ * - Compact vertical spacing to eliminate large blank gaps across pages
+ */
+function normalizeImportedBodyTypography(doc, importedNodes) {
+  if (!Array.isArray(importedNodes) || importedNodes.length === 0) return
+
+  const paragraphs = []
+  for (const node of importedNodes) {
+    if (node.nodeType !== 1) continue
+    if (node.localName === 'p' && node.namespaceURI === W_NS) {
+      paragraphs.push(node)
+    } else if (typeof node.getElementsByTagNameNS === 'function') {
+      const nested = node.getElementsByTagNameNS(W_NS, 'p')
+      for (let i = 0; i < nested.length; i++) {
+        paragraphs.push(nested[i])
+      }
+    }
+  }
+
+  for (const p of paragraphs) {
+    const inTableCell = isInsideTableCell(p)
+    const isHeading = !inTableCell && isHeadingParagraph(p)
+    const targetHalfPoints = isHeading ? 22 : 20 // 11pt for headings, 10pt for body
+
+    if (isHeading) {
+      setParagraphJustification(doc, p, 'left')
+      setParagraphSuppressAutoHyphens(doc, p)
+      normalizeImportedParagraphSpacing(doc, p, true)
+    } else if (!inTableCell) {
+      normalizeImportedParagraphSpacing(doc, p, false)
+      const keepExistingCenterRight =
+        (isCaptionParagraph(p) || hasVisualFigure(p) || isDisplayMathOnlyParagraph(p)) &&
+        (() => {
+          const jc = p.getElementsByTagNameNS(W_NS, 'jc')[0]
+          const val = jc ? (jc.getAttributeNS(W_NS, 'val') || jc.getAttribute(`${jc.prefix || 'w'}:val`)) : ''
+          return val === 'center' || val === 'right'
+        })()
+
+      if (!keepExistingCenterRight && !hasVisualFigure(p) && !isDisplayMathOnlyParagraph(p)) {
+        stripTrailingSoftBreaks(p)
+        setParagraphJustification(doc, p, 'both')
+      }
+    }
+
+    setParagraphFontSize(doc, p, targetHalfPoints)
+    const runs = p.getElementsByTagNameNS(W_NS, 'r')
+    for (let i = 0; i < runs.length; i++) {
+      if (isInsideMathNode(runs[i])) continue
+      setRunFontSize(doc, runs[i], targetHalfPoints)
+    }
+  }
+}
+
+/**
+ * Updates the Normal style default font size in styles.xml to the target half-points.
+ */
+function updateNormalStyleFontSize(stylesXmlStr, halfPoints = 20) {
+  if (!stylesXmlStr) return stylesXmlStr
+  return stylesXmlStr.replace(
+    /(<w:style\b[^>]*\bw:styleId="Normal"[^>]*>[\s\S]*?)(<\/w:style>)/i,
+    (match, bodyPart, closingTag) => {
+      let updated = bodyPart
+        .replace(/<w:sz\b[^>]*\/?>/gi, `<w:sz w:val="${halfPoints}"/>`)
+        .replace(/<w:szCs\b[^>]*\/?>/gi, `<w:szCs w:val="${halfPoints}"/>`)
+      if (!/<w:sz\b/i.test(updated) && /<w:rPr\b/i.test(updated)) {
+        updated = updated.replace(/<\/w:rPr>/i, `<w:sz w:val="${halfPoints}"/><w:szCs w:val="${halfPoints}"/></w:rPr>`)
+      }
+      return `${updated}${closingTag}`
+    }
+  )
+}
+
+function hasVisualFigure(node) {
+  if (!node) return false
+  return (
+    node.getElementsByTagNameNS(W_NS, 'drawing').length > 0 ||
+    node.getElementsByTagNameNS(W_NS, 'pict').length > 0 ||
+    node.getElementsByTagNameNS(WP_NS, 'anchor').length > 0
+  )
+}
+
+function isCaptionParagraph(pNode) {
+  if (!pNode) return false
+  const pStyle = pNode.getElementsByTagNameNS(W_NS, 'pStyle')[0]
+  const styleVal = pStyle
+    ? (pStyle.getAttributeNS(W_NS, 'val') || pStyle.getAttribute(`${pStyle.prefix || 'w'}:val`) || pStyle.getAttribute('val') || '')
+    : ''
+  if (/caption/i.test(styleVal)) return true
+  const text = (pNode.textContent || '').trim()
+  return /^(?:Fig(?:ure)?\.?|Table|Algorithm)\s+\d+[:.\s-]/i.test(text)
+}
+
+/**
+ * Prevents orphaned headings and split figure/table caption blocks across pages or columns.
+ */
+export function applyKeepRulesToBody(doc, body) {
+  if (!doc || !body) return
+  const children = Array.from(body.childNodes).filter((n) => n.nodeType === 1)
+  for (let i = 0; i < children.length; i++) {
+    const el = children[i]
+    const tag = (el.localName || '').toLowerCase()
+    if (tag !== 'p') continue
+
+    const nextEl = children[i + 1]
+    const nextTag = nextEl ? (nextEl.localName || '').toLowerCase() : ''
+
+    if (isHeadingParagraph(el)) {
+      ensureParagraphKeep(doc, el, { keepNext: true, keepLines: true })
+    }
+
+    if (hasVisualFigure(el)) {
+      const nextIsCaption = nextTag === 'p' && isCaptionParagraph(nextEl)
+      ensureParagraphKeep(doc, el, { keepNext: nextIsCaption, keepLines: true })
+    }
+
+    if (isCaptionParagraph(el)) {
+      const text = (el.textContent || '').trim()
+      const isTableOrAlgCaption = /^(?:Table|Algorithm)\s+\d+/i.test(text)
+      ensureParagraphKeep(doc, el, {
+        keepNext: isTableOrAlgCaption && Boolean(nextEl),
+        keepLines: true,
+      })
+    }
+  }
+}
+
+/**
+ * Enables automatic word hyphenation in word/settings.xml to prevent wide
+ * spacing rivers in narrow two-column justified text.
+ */
+export function enableAutoHyphenation(settingsXmlStr, parser, serializer) {
+  if (!settingsXmlStr) return settingsXmlStr
+  const settingsDoc = parser.parseFromString(settingsXmlStr, 'text/xml')
+  const root = settingsDoc.documentElement
+  if (!root) return settingsXmlStr
+  const prefix = root.prefix || 'w'
+
+  let autoHyphen = settingsDoc.getElementsByTagNameNS(W_NS, 'autoHyphenation')[0]
+  if (!autoHyphen) {
+    autoHyphen = settingsDoc.createElementNS(W_NS, `${prefix}:autoHyphenation`)
+    root.appendChild(autoHyphen)
+  }
+  autoHyphen.setAttributeNS(W_NS, `${prefix}:val`, '1')
+
+  let hyphenZone = settingsDoc.getElementsByTagNameNS(W_NS, 'hyphenationZone')[0]
+  if (!hyphenZone) {
+    hyphenZone = settingsDoc.createElementNS(W_NS, `${prefix}:hyphenationZone`)
+    root.appendChild(hyphenZone)
+  }
+  hyphenZone.setAttributeNS(W_NS, `${prefix}:val`, '360')
+
+  let consecLimit = settingsDoc.getElementsByTagNameNS(W_NS, 'consecutiveHyphenLimit')[0]
+  if (!consecLimit) {
+    consecLimit = settingsDoc.createElementNS(W_NS, `${prefix}:consecutiveHyphenLimit`)
+    root.appendChild(consecLimit)
+  }
+  consecLimit.setAttributeNS(W_NS, `${prefix}:val`, '2')
+
+  return serializer.serializeToString(settingsDoc)
+}
+
+function toNonBreakingAuthorName(entry) {
+  if (!entry || typeof entry !== 'string') return entry
+  return entry
+    .replace(/(\b[A-Za-z]{1,3}\.)\s+/g, '$1\u00A0')
+    .replace(/\s+([A-Za-z]\.?)(?=[⁰¹²³⁴⁵⁶⁷⁸⁹*,]|$)/g, '\u00A0$1')
+}
+
+function ensureSectionFooterReferences(doc) {
+  const sectPrs = Array.from(doc.getElementsByTagNameNS(W_NS, 'sectPr'))
+  if (sectPrs.length === 0) return
+
+  let defaultFooterRelId = null
+  for (const sp of sectPrs) {
+    const refs = Array.from(sp.getElementsByTagNameNS(W_NS, 'footerReference'))
+    for (const ref of refs) {
+      const fType = ref.getAttributeNS(W_NS, 'type') || ref.getAttribute('w:type') || 'default'
+      if (fType === 'default') {
+        defaultFooterRelId = ref.getAttributeNS(R_NS, 'id') || ref.getAttribute('r:id') || null
+        break
+      }
+    }
+    if (defaultFooterRelId) break
+  }
+  if (!defaultFooterRelId) return
+
+  for (const sp of sectPrs) {
+    const prefix = sp.prefix || 'w'
+    const refs = Array.from(sp.getElementsByTagNameNS(W_NS, 'footerReference'))
+    const hasDefault = refs.some((ref) => (ref.getAttributeNS(W_NS, 'type') || ref.getAttribute('w:type') || 'default') === 'default')
+    if (!hasDefault) {
+      const footerRef = doc.createElementNS(W_NS, `${prefix}:footerReference`)
+      footerRef.setAttributeNS(W_NS, `${prefix}:type`, 'default')
+      footerRef.setAttributeNS(R_NS, 'r:id', defaultFooterRelId)
+      sp.insertBefore(footerRef, sp.firstChild)
+    }
+  }
+}
+
 /**
  * Generates the journal-formatted DOCX buffer using the IJIDCR Master Template.
  *
@@ -1292,7 +1960,9 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
     manuscript.article_type ||
     'RESEARCH ARTICLE'
   ).toUpperCase().trim()
-  const articleId = manuscript.submission_number || `IJIDCR-${String(manuscript.id || '26-00001').slice(0, 10)}`
+  const rawFallbackId = String(manuscript.id || '2600001').replace(/[^A-Za-z0-9]/g, '').slice(0, 8).toUpperCase()
+  const cleanSubNum = manuscript.submission_number ? String(manuscript.submission_number).trim().replace(/-+$/, '') : ''
+  const articleId = cleanSubNum || `IJIDCR-${rawFallbackId || '2600001'}`
   const volume = publication.volume || 1
   const issue = publication.issue || 1
   const year = publication.publication_year || (publication.published_at ? new Date(publication.published_at).getFullYear() : new Date().getFullYear())
@@ -1334,98 +2004,105 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
 
     // Replace Subject/Category and DOI on Line 1
     if (text.includes('RESEARCH ARTICLE') || text.includes('DOI:') || text.includes('10.68968')) {
+      const pPr = ensureParagraphPr(doc, p)
+      const pPrefix = pPr.prefix || p.prefix || 'w'
       // 1. Remove underline from paragraph properties (pPr) if present
-      const pPr = p.getElementsByTagNameNS(W_NS, 'pPr')[0]
-      if (pPr) {
-        const uEls = Array.from(pPr.getElementsByTagNameNS(W_NS, 'u'))
-        for (const u of uEls) {
-          pPr.removeChild(u)
-        }
+      const uEls = Array.from(pPr.getElementsByTagNameNS(W_NS, 'u'))
+      for (const u of uEls) {
+        pPr.removeChild(u)
       }
+      // Remove Header style inheritance so its built-in center/right tabs cannot hijack the DOI tab stop
+      const pStyleEl = pPr.getElementsByTagNameNS(W_NS, 'pStyle')[0]
+      if (pStyleEl) {
+        pPr.removeChild(pStyleEl)
+      }
+      // Prevent hyphenation and right-align DOI cleanly at 425pt from left margin (~482.7pt, 22pt left of 505.3pt logo)
+      setParagraphSuppressAutoHyphens(doc, p)
+      let tabsEl = pPr.getElementsByTagNameNS(W_NS, 'tabs')[0]
+      if (!tabsEl) {
+        tabsEl = doc.createElementNS(W_NS, `${pPrefix}:tabs`)
+        insertIntoParagraphPr(pPr, tabsEl)
+      }
+      while (tabsEl.firstChild) tabsEl.removeChild(tabsEl.firstChild)
+      const tabDef = doc.createElementNS(W_NS, `${pPrefix}:tab`)
+      tabDef.setAttributeNS(W_NS, `${pPrefix}:val`, 'right')
+      tabDef.setAttributeNS(W_NS, `${pPrefix}:pos`, '8500')
+      tabsEl.appendChild(tabDef)
 
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
+      let placedTab = false
       for (let i = 0; i < runs.length; i++) {
         const rText = getText(runs[i])
+        const rPrefix = runs[i].prefix || 'w'
         if (rText.includes('RESEARCH ARTICLE')) {
           setText(doc, runs[i], subjectCategory)
           setRunFont(doc, runs[i], EB_GARAMOND)
           setRunColor(doc, runs[i], 'C4A24C') // rgb(196, 162, 76) - Subject/Category color
-          // Make Subject/Category bold
           let rPr = runs[i].getElementsByTagNameNS(W_NS, 'rPr')[0]
           if (!rPr) {
-            rPr = doc.createElementNS(W_NS, `${runs[i].prefix || 'w'}:rPr`)
+            rPr = doc.createElementNS(W_NS, `${rPrefix}:rPr`)
             runs[i].insertBefore(rPr, runs[i].firstChild)
           }
           let bEl = rPr.getElementsByTagNameNS(W_NS, 'b')[0]
           if (!bEl) {
-            bEl = doc.createElementNS(W_NS, `${runs[i].prefix || 'w'}:b`)
+            bEl = doc.createElementNS(W_NS, `${rPrefix}:b`)
             rPr.appendChild(bEl)
-          }
-          // Ensure ONLY this run has underline
-          rPr = runs[i].getElementsByTagNameNS(W_NS, 'rPr')[0]
-          if (!rPr) {
-            rPr = doc.createElementNS(W_NS, `${runs[i].prefix || 'w'}:rPr`)
-            runs[i].insertBefore(rPr, runs[i].firstChild)
           }
           let uEl = rPr.getElementsByTagNameNS(W_NS, 'u')[0]
           if (!uEl) {
-            uEl = doc.createElementNS(W_NS, `${runs[i].prefix || 'w'}:u`)
+            uEl = doc.createElementNS(W_NS, `${rPrefix}:u`)
             rPr.appendChild(uEl)
           }
-          uEl.setAttributeNS(W_NS, `${runs[i].prefix || 'w'}:val`, 'single')
+          uEl.setAttributeNS(W_NS, `${rPrefix}:val`, 'single')
         } else if (rText.includes('DOI:') || rText.includes('10.68968')) {
           setText(doc, runs[i], doiText)
           const rPr = runs[i].getElementsByTagNameNS(W_NS, 'rPr')[0]
           if (rPr) {
-            const uEls = Array.from(rPr.getElementsByTagNameNS(W_NS, 'u'))
-            for (const u of uEls) rPr.removeChild(u)
+            const runUEls = Array.from(rPr.getElementsByTagNameNS(W_NS, 'u'))
+            for (const u of runUEls) rPr.removeChild(u)
           }
         } else {
-          // Spacer runs between Category and DOI must NOT have underline
+          // Spacer runs between Category and DOI: clear underline/spaces and insert one pure tab run
           const rPr = runs[i].getElementsByTagNameNS(W_NS, 'rPr')[0]
           if (rPr) {
-            const uEls = Array.from(rPr.getElementsByTagNameNS(W_NS, 'u'))
-            for (const u of uEls) rPr.removeChild(u)
+            const runUEls = Array.from(rPr.getElementsByTagNameNS(W_NS, 'u'))
+            for (const u of runUEls) rPr.removeChild(u)
           }
-        }
-      }
-      // If spacer runs exist between Subject/Category and DOI, normalize so they fit on Line 1
-      if (runs.length >= 6) {
-        if (runs[1]) {
-          const rPr = runs[1].getElementsByTagNameNS(W_NS, 'rPr')[0]
-          if (rPr) {
-            const uEls = Array.from(rPr.getElementsByTagNameNS(W_NS, 'u'))
-            for (const u of uEls) rPr.removeChild(u)
+          for (const tEl of Array.from(runs[i].getElementsByTagNameNS(W_NS, 't'))) {
+            runs[i].removeChild(tEl)
           }
-          setText(doc, runs[1], '')
-        }
-        setText(doc, runs[3], '                            ')
-        if (runs.length > 4) {
-          setText(doc, runs[4], '')
+          if (!placedTab && i > 0) {
+            const tabEl = doc.createElementNS(W_NS, `${rPrefix}:tab`)
+            runs[i].appendChild(tabEl)
+            placedTab = true
+          }
         }
       }
     }
 
-    // Journal Title (INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL COMPUTING RESEARCH)
+    // Journal Title: force clean two-line break before COMPUTING and prevent hyphenation
     if (text.includes('INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL COMPUTING RESEARCH')) {
       setParagraphFont(doc, p, EB_GARAMOND)
       setParagraphColor(doc, p, '0B1B3A')
-      setParagraphFontSize(doc, p, 26) // 13pt (increased from 11pt / sz="22") ensures prominent, authoritative header presence
-      const pPr = p.getElementsByTagNameNS(W_NS, 'pPr')[0]
-      if (pPr) {
-        let spacing = pPr.getElementsByTagNameNS(W_NS, 'spacing')[0]
-        if (!spacing) {
-          spacing = doc.createElementNS(W_NS, 'w:spacing')
-          pPr.appendChild(spacing)
-        }
-        spacing.setAttributeNS(W_NS, 'w:line', '280')
-        spacing.setAttributeNS(W_NS, 'w:lineRule', 'auto')
+      setParagraphFontSize(doc, p, 26) // 13pt
+      setParagraphSuppressAutoHyphens(doc, p)
+      const pPr = ensureParagraphPr(doc, p)
+      let spacing = pPr.getElementsByTagNameNS(W_NS, 'spacing')[0]
+      if (!spacing) {
+        spacing = doc.createElementNS(W_NS, `${pPr.prefix || 'w'}:spacing`)
+        pPr.appendChild(spacing)
       }
+      spacing.setAttributeNS(W_NS, 'w:line', '280')
+      spacing.setAttributeNS(W_NS, 'w:lineRule', 'auto')
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
-      for (let i = 0; i < runs.length; i++) {
-        setRunFont(doc, runs[i], EB_GARAMOND)
-        setRunColor(doc, runs[i], '0B1B3A')
-        setRunFontSize(doc, runs[i], 26)
+      if (runs.length > 0) {
+        setRunFont(doc, runs[0], EB_GARAMOND)
+        setRunColor(doc, runs[0], '0B1B3A')
+        setRunFontSize(doc, runs[0], 26)
+        setRunWithBreaks(doc, runs[0], 'INTERNATIONAL JOURNAL OF INTELLIGENT DIGITAL\nCOMPUTING RESEARCH (IJIDCR)')
+        for (let i = 1; i < runs.length; i++) {
+          setText(doc, runs[i], '')
+        }
       }
     }
 
@@ -1460,12 +2137,14 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
 
     // Replace Authors
     if (text.includes('Dr. A. Kumar¹')) {
+      ensureParagraphKeep(doc, p, { keepLines: true })
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
       if (runs.length > 0) {
+        const firstAuthor = toNonBreakingAuthorName(authorEntries[0] || authorsLine)
         if (authorEntries.length <= 1) {
-          setText(doc, runs[0], (authorEntries[0] || authorsLine) + orcidGap(0))
+          setText(doc, runs[0], firstAuthor + orcidGap(0))
         } else {
-          setText(doc, runs[0], (authorEntries[0] || authorsLine) + ',' + orcidGap(0))
+          setText(doc, runs[0], firstAuthor + ',' + orcidGap(0))
         }
         // Set EB Garamond font and increased size for author names
         setRunFont(doc, runs[0], EB_GARAMOND)
@@ -1477,48 +2156,53 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
     } else if (text.includes('Dr. B. Priya²')) {
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
       if (authorEntries.length >= 2) {
+        ensureParagraphKeep(doc, p, { keepLines: true })
         const comma = authorEntries.length > 2 ? ',' : ''
         if (runs.length > 0) {
-          setText(doc, runs[0], authorEntries[1] + comma + orcidGap(1))
-          // Set EB Garamond font and increased size for author names
+          setText(doc, runs[0], toNonBreakingAuthorName(authorEntries[1]) + comma + orcidGap(1))
           setRunFont(doc, runs[0], EB_GARAMOND)
           setRunFontSize(doc, runs[0], 24)
           for (let j = 1; j < runs.length; j++) setText(doc, runs[j], '')
         }
-      } else {
-        for (let j = 0; j < runs.length; j++) setText(doc, runs[j], '')
+      } else if (p.getElementsByTagNameNS(W_NS, 'sectPr').length === 0 && p.parentNode) {
+        p.parentNode.removeChild(p)
       }
     } else if (text.includes('Mr. C. Arun³')) {
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
       if (authorEntries.length >= 3) {
+        ensureParagraphKeep(doc, p, { keepLines: true })
         const remaining = authorEntries.slice(2).map((entry, relIdx) => {
           const idx = relIdx + 2
           const comma = idx < authorEntries.length - 1 ? ',' : ''
-          return `${entry}${comma}${orcidGap(idx)}`
+          return `${toNonBreakingAuthorName(entry)}${comma}${orcidGap(idx)}`
         }).join(' ')
         if (runs.length > 0) {
           setText(doc, runs[0], remaining)
-          // Set EB Garamond font and increased size for author names
           setRunFont(doc, runs[0], EB_GARAMOND)
           setRunFontSize(doc, runs[0], 24)
           for (let j = 1; j < runs.length; j++) setText(doc, runs[j], '')
         }
-      } else {
-        for (let j = 0; j < runs.length; j++) setText(doc, runs[j], '')
+      } else if (p.getElementsByTagNameNS(W_NS, 'sectPr').length === 0 && p.parentNode) {
+        p.parentNode.removeChild(p)
       }
     }
 
     // Replace Affiliations & Corresponding Author
     if (text.includes('Department of Computer Science') || text.includes('ABC University')) {
+      ensureParagraphKeep(doc, p, { keepLines: true })
+      setParagraphFont(doc, p, EB_GARAMOND)
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
       if (runs.length >= 2) {
         setText(doc, runs[0], affiliationsLine)
+        setRunFont(doc, runs[0], EB_GARAMOND)
         setText(doc, runs[1], `\n${correspondingLine}`)
+        setRunFont(doc, runs[1], EB_GARAMOND)
         for (let j = 2; j < runs.length; j++) {
           setText(doc, runs[j], '')
         }
       } else if (runs.length === 1) {
         setText(doc, runs[0], `${affiliationsLine}\n${correspondingLine}`)
+        setRunFont(doc, runs[0], EB_GARAMOND)
       }
     }
 
@@ -1556,6 +2240,7 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
 
     // Replace Abstract
     if (text.includes('Smart campuses generate large volumes')) {
+      setParagraphJustification(doc, p, 'both')
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
       if (runs.length > 0) {
         setText(doc, runs[0], abstractText)
@@ -1565,15 +2250,24 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
       }
     }
 
-    // Replace Keywords
+    // Replace Keywords (remove empty keywords line if omitted to eliminate blank gap)
     if (text.includes('Keywords: Artificial Intelligence')) {
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
-      if (runs.length > 0) {
+      if (!keywordsLine && p.getElementsByTagNameNS(W_NS, 'sectPr').length === 0 && p.parentNode) {
+        p.parentNode.removeChild(p)
+      } else if (runs.length > 0) {
+        setParagraphJustification(doc, p, 'both')
         setText(doc, runs[0], keywordsLine)
         for (let j = 1; j < runs.length; j++) {
           setText(doc, runs[j], '')
         }
       }
+    }
+
+    // Compact empty section-break carrier paragraphs so they do not inject an extra blank line row
+    if (text === '' && p.getElementsByTagNameNS(W_NS, 'sectPr').length > 0 && !hasVisualFigure(p)) {
+      setParagraphSpacing(doc, p, { before: 0, after: 0, line: 20, lineRule: 'exact' })
+      setParagraphFontSize(doc, p, 2)
     }
   }
 
@@ -1587,12 +2281,14 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
     }
   }
 
+  const importedBodyNodes = []
   if (placeholderIndex !== -1) {
     const placeholderNode = allChildren[placeholderIndex]
     // Insert all extracted elements before placeholderNode
     for (const elem of extractedElements) {
       const imported = doc.importNode(elem, true)
       body.insertBefore(imported, placeholderNode)
+      importedBodyNodes.push(imported)
     }
     // Remove placeholderNode
     body.removeChild(placeholderNode)
@@ -1603,13 +2299,23 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
     for (const elem of extractedElements) {
       const imported = doc.importNode(elem, true)
       body.insertBefore(imported, finalSectPr)
+      importedBodyNodes.push(imported)
     }
   }
+
+  // 6.0 Normalize imported body typography (10pt body, 11pt left-justified inner headings) before table compaction
+  normalizeImportedBodyTypography(doc, importedBodyNodes)
 
   // 6.1 Sanitize and fit all tables to prevent overflow outside left/right margins
   sanitizeAndFitTables(doc)
 
-  // 6.2 Enforce EB Garamond as global font across entire document (all paragraphs, runs, tables, headings, body)
+  // 6.2 Prevent orphaned headings and split figure/caption blocks
+  applyKeepRulesToBody(doc, body)
+
+  // 6.3 Ensure all sections preserve footer references across page breaks
+  ensureSectionFooterReferences(doc)
+
+  // 6.4 Enforce EB Garamond as global font across entire document (preserving math fonts)
   enforceGlobalFont(doc, EB_GARAMOND)
 
   // 7. Update Footer XML for near-footer logo ASGARD font and page numbering
@@ -1620,32 +2326,26 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
     targetZip.file('word/footer1.xml', serializer.serializeToString(footerDoc))
   }
 
-  // 8. Ensure styles.xml and theme use EB Garamond as global defaults
+  // 7.5 Enable automatic hyphenation in settings.xml for narrow two-column text
+  const settingsXmlStr = await targetZip.file('word/settings.xml')?.async('string')
+  if (settingsXmlStr) {
+    targetZip.file('word/settings.xml', enableAutoHyphenation(settingsXmlStr, parser, serializer))
+  }
+
+  // 8. Ensure styles.xml and theme use EB Garamond as global defaults (preserving Cambria Math) and 10pt Normal body
   let stylesXmlStr = await targetZip.file('word/styles.xml')?.async('string')
   if (stylesXmlStr) {
-    stylesXmlStr = stylesXmlStr
-      .replaceAll('Times New Roman', EB_GARAMOND)
-      .replaceAll('Tw Cen MT', EB_GARAMOND)
-      .replaceAll('Calibri', EB_GARAMOND)
-      .replaceAll('Cambria', EB_GARAMOND)
+    stylesXmlStr = replaceDocumentFonts(stylesXmlStr, EB_GARAMOND)
+    stylesXmlStr = updateNormalStyleFontSize(stylesXmlStr, 20)
     targetZip.file('word/styles.xml', stylesXmlStr)
   }
   let stylesEffXmlStr = await targetZip.file('word/stylesWithEffects.xml')?.async('string')
   if (stylesEffXmlStr) {
-    stylesEffXmlStr = stylesEffXmlStr
-      .replaceAll('Times New Roman', EB_GARAMOND)
-      .replaceAll('Tw Cen MT', EB_GARAMOND)
-      .replaceAll('Calibri', EB_GARAMOND)
-      .replaceAll('Cambria', EB_GARAMOND)
-    targetZip.file('word/stylesWithEffects.xml', stylesEffXmlStr)
+    targetZip.file('word/stylesWithEffects.xml', replaceDocumentFonts(stylesEffXmlStr, EB_GARAMOND))
   }
   let themeXmlStr = await targetZip.file('word/theme/theme1.xml')?.async('string')
   if (themeXmlStr) {
-    themeXmlStr = themeXmlStr
-      .replaceAll('Calibri', EB_GARAMOND)
-      .replaceAll('Cambria', EB_GARAMOND)
-      .replaceAll('Times New Roman', EB_GARAMOND)
-    targetZip.file('word/theme/theme1.xml', themeXmlStr)
+    targetZip.file('word/theme/theme1.xml', replaceDocumentFonts(themeXmlStr, EB_GARAMOND))
   }
 
   // 9. Ensure EB Garamond is in fontTable.xml

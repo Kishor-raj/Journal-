@@ -21,6 +21,7 @@ const NAV = {
         label: 'Management',
         items: [
           { to: '/admin/users', label: 'Users', icon: 'fa-users' },
+          { to: '/admin/published-documents', label: 'Published Documents', icon: 'fa-book-open' },
           { to: '/admin/editorial-applications', label: 'Editorial Applications', icon: 'fa-user-tie', match: ['/admin/editorial-applications'] },
           { to: '/admin/contact-inquiries', label: 'Contact Inquiries', icon: 'fa-envelope-open-text' },
         ],
