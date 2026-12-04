@@ -580,8 +580,157 @@ export function repositionCrossrefLogo(doc, body, _relsDoc = null, _doiUrl = nul
 
 // Attempt to replace Crossref logo with new image from Crossref CDN
 // Note: DOCX files cannot directly reference external URLs for images.
+function ensureContentTypeDefault(typesDoc, ext, contentType) {
+  const cleanExt = String(ext || '').replace(/^\./, '').toLowerCase()
+  if (!cleanExt || !typesDoc?.documentElement) return
+  const typesRoot = typesDoc.documentElement
+  const defaults = typesRoot.getElementsByTagName('Default')
+  for (let j = 0; j < defaults.length; j++) {
+    if (defaults[j].getAttribute('Extension')?.toLowerCase() === cleanExt) return
+  }
+  const newDef = typesDoc.createElement('Default')
+  newDef.setAttribute('Extension', cleanExt)
+  newDef.setAttribute('ContentType', contentType)
+  typesRoot.appendChild(newDef)
+}
+
+function ensureContentTypeOverride(typesDoc, partName, contentType) {
+  if (!partName || !contentType || !typesDoc?.documentElement) return
+  const normalizedPart = partName.startsWith('/') ? partName : `/${partName}`
+  const typesRoot = typesDoc.documentElement
+  const overrides = typesRoot.getElementsByTagName('Override')
+  for (let i = 0; i < overrides.length; i++) {
+    if (overrides[i].getAttribute('PartName') === normalizedPart) return
+  }
+  const el = typesDoc.createElement('Override')
+  el.setAttribute('PartName', normalizedPart)
+  el.setAttribute('ContentType', contentType)
+  typesRoot.appendChild(el)
+}
+
+function getAuthorOverrideContentType(authorTypesDoc, zipPath) {
+  if (!authorTypesDoc || !zipPath) return null
+  const partName = zipPath.startsWith('/') ? zipPath : `/${zipPath}`
+  const overrides = authorTypesDoc.getElementsByTagName('Override')
+  for (let i = 0; i < overrides.length; i++) {
+    if (overrides[i].getAttribute('PartName') === partName) {
+      return overrides[i].getAttribute('ContentType') || null
+    }
+  }
+  return null
+}
+
+function resolveAuthorZipPath(target, baseDir = 'word') {
+  if (!target) return null
+  if (target.startsWith('/')) return target.slice(1)
+  return path.posix.normalize(path.posix.join(baseDir, target))
+}
+
+async function copyChartSubParts({
+  authorZip,
+  targetZip,
+  authorChartPath,
+  targetChartPath,
+  chartIndex,
+  authorTypesDoc,
+  targetTypesDoc,
+  parser,
+  serializer,
+}) {
+  const authorChartDir = path.posix.dirname(authorChartPath)
+  const authorChartBase = path.posix.basename(authorChartPath)
+  const authorChartRelsPath = path.posix.join(authorChartDir, '_rels', `${authorChartBase}.rels`)
+  const chartRelsXml = await authorZip.file(authorChartRelsPath)?.async('string')
+  if (!chartRelsXml) return
+
+  const relsDoc = parser.parseFromString(chartRelsXml, 'text/xml')
+  const rels = Array.from(relsDoc.getElementsByTagName('Relationship'))
+  const targetChartDir = path.posix.dirname(targetChartPath)
+
+  for (let j = 0; j < rels.length; j++) {
+    const rel = rels[j]
+    const targetMode = rel.getAttribute('TargetMode') || ''
+    const relTarget = rel.getAttribute('Target') || ''
+    const relType = rel.getAttribute('Type') || ''
+    if (!relTarget || targetMode === 'External') continue
+
+    const resolvedSrcPath = resolveAuthorZipPath(relTarget, authorChartDir)
+    const srcFile = resolvedSrcPath ? authorZip.file(resolvedSrcPath) : null
+    if (!srcFile) continue
+
+    const ext = path.extname(resolvedSrcPath) || '.xml'
+    const isXmlSubPart = ext.toLowerCase() === '.xml'
+    const subDir = relType.includes('package') || relType.includes('oleObject') ? 'word/embeddings' : targetChartDir
+    const destPath = path.posix.join(subDir, `auth_chart_${chartIndex}_part_${j}${ext}`)
+    const buf = await srcFile.async('nodebuffer')
+    targetZip.file(destPath, buf)
+
+    const relativeTarget = path.posix.relative(targetChartDir, destPath)
+    rel.setAttribute('Target', relativeTarget)
+
+    const overrideCt = getAuthorOverrideContentType(authorTypesDoc, resolvedSrcPath)
+    if (overrideCt) {
+      ensureContentTypeOverride(targetTypesDoc, destPath, overrideCt)
+    } else if (!isXmlSubPart) {
+      const cleanExt = ext.replace(/^\./, '').toLowerCase()
+      const ct =
+        cleanExt === 'xlsx'
+          ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          : cleanExt === 'jpg' || cleanExt === 'jpeg'
+            ? 'image/jpeg'
+            : `application/${cleanExt}`
+      ensureContentTypeDefault(targetTypesDoc, cleanExt, ct)
+    }
+  }
+
+  const targetChartBase = path.posix.basename(targetChartPath)
+  const targetChartRelsPath = path.posix.join(targetChartDir, '_rels', `${targetChartBase}.rels`)
+  targetZip.file(targetChartRelsPath, serializer.serializeToString(relsDoc))
+}
+
 /**
- * Copies embedded images from author package into the publication package.
+ * Remaps copied relationship IDs (images, charts, VML images) inside an author body element.
+ */
+function remapAuthorRelationships(element, relIdMap) {
+  if (!element || !relIdMap || relIdMap.size === 0) return
+
+  const blips = element.getElementsByTagNameNS('*', 'blip')
+  for (let i = 0; i < blips.length; i++) {
+    const blip = blips[i]
+    for (const attr of ['embed', 'link']) {
+      const oldVal = blip.getAttributeNS(R_NS, attr) || blip.getAttribute(`r:${attr}`)
+      if (oldVal && relIdMap.has(oldVal)) {
+        blip.setAttribute(`r:${attr}`, relIdMap.get(oldVal))
+      }
+    }
+  }
+
+  const charts = element.getElementsByTagNameNS('*', 'chart')
+  for (let i = 0; i < charts.length; i++) {
+    const chart = charts[i]
+    const oldId = chart.getAttributeNS(R_NS, 'id') || chart.getAttribute('r:id')
+    if (oldId && relIdMap.has(oldId)) {
+      if (chart.hasAttributeNS(R_NS, 'id')) {
+        chart.setAttributeNS(R_NS, `${chart.lookupPrefix(R_NS) || 'r'}:id`, relIdMap.get(oldId))
+      } else {
+        chart.setAttribute('r:id', relIdMap.get(oldId))
+      }
+    }
+  }
+
+  const vmlImages = element.getElementsByTagNameNS('*', 'imagedata')
+  for (let i = 0; i < vmlImages.length; i++) {
+    const img = vmlImages[i]
+    const oldId = img.getAttributeNS(R_NS, 'id') || img.getAttribute('r:id')
+    if (oldId && relIdMap.has(oldId)) {
+      img.setAttribute('r:id', relIdMap.get(oldId))
+    }
+  }
+}
+
+/**
+ * Copies embedded images and OpenXML charts (with sub-parts and Content_Types)
+ * from the author package into the publication package.
  */
 async function copyAuthorMedia(authorZip, targetZip, targetRelsDoc, targetTypesDoc) {
   const relIdMap = new Map()
@@ -589,8 +738,12 @@ async function copyAuthorMedia(authorZip, targetZip, targetRelsDoc, targetTypesD
   const authorRelsXml = await authorZip.file('word/_rels/document.xml.rels')?.async('string')
   if (!authorRelsXml) return relIdMap
 
-  const authorRelsDoc = new DOMParser().parseFromString(authorRelsXml, 'text/xml')
+  const parser = new DOMParser()
+  const serializer = new XMLSerializer()
+  const authorRelsDoc = parser.parseFromString(authorRelsXml, 'text/xml')
   const authorRels = authorRelsDoc.getElementsByTagName('Relationship')
+  const authorTypesXml = await authorZip.file('[Content_Types].xml')?.async('string')
+  const authorTypesDoc = authorTypesXml ? parser.parseFromString(authorTypesXml, 'text/xml') : null
 
   // Find highest existing rId in target
   const targetRels = targetRelsDoc.getElementsByTagName('Relationship')
@@ -605,48 +758,67 @@ async function copyAuthorMedia(authorZip, targetZip, targetRelsDoc, targetTypesD
     const rel = authorRels[i]
     const type = rel.getAttribute('Type') || ''
     const target = rel.getAttribute('Target') || ''
+    const targetMode = rel.getAttribute('TargetMode') || ''
     const oldId = rel.getAttribute('Id') || ''
+    if (!target || targetMode === 'External') continue
 
-    if (type.includes('image')) {
-      const authorImgPath = target.startsWith('media/') ? `word/${target}` : `word/${target.replace(/^..\//, '')}`
-      const imgFile = authorZip.file(authorImgPath)
-      if (imgFile) {
-        maxRId += 1
-        const newId = `rId${maxRId}`
-        const ext = path.extname(target) || '.png'
-        const newFilename = `auth_img_${maxRId}${ext}`
-        const newTargetPath = `media/${newFilename}`
+    const isImage = type.includes('image')
+    const isChart = type.endsWith('/chart') || type.includes('/chart')
+    if (!isImage && !isChart) continue
 
-        const imgBuffer = await imgFile.async('nodebuffer')
-        targetZip.file(`word/${newTargetPath}`, imgBuffer)
+    const authorSrcPath = resolveAuthorZipPath(target, 'word')
+    const srcFile = authorSrcPath ? authorZip.file(authorSrcPath) : null
+    if (!srcFile) continue
 
-        // Add to target rels
-        const newRel = targetRelsDoc.createElement('Relationship')
-        newRel.setAttribute('Id', newId)
-        newRel.setAttribute('Type', type)
-        newRel.setAttribute('Target', newTargetPath)
-        targetRelsDoc.documentElement.appendChild(newRel)
+    maxRId += 1
+    const newId = `rId${maxRId}`
 
-        // Ensure extension in [Content_Types].xml
-        const cleanExt = ext.replace(/^\./, '').toLowerCase()
-        const typesRoot = targetTypesDoc.documentElement
-        const defaults = typesRoot.getElementsByTagName('Default')
-        let hasExt = false
-        for (let j = 0; j < defaults.length; j++) {
-          if (defaults[j].getAttribute('Extension')?.toLowerCase() === cleanExt) {
-            hasExt = true
-            break
-          }
-        }
-        if (!hasExt) {
-          const newDef = targetTypesDoc.createElement('Default')
-          newDef.setAttribute('Extension', cleanExt)
-          newDef.setAttribute('ContentType', cleanExt === 'jpg' ? 'image/jpeg' : `image/${cleanExt}`)
-          typesRoot.appendChild(newDef)
-        }
+    if (isImage) {
+      const ext = path.extname(target) || '.png'
+      const newTargetPath = `media/auth_img_${maxRId}${ext}`
+      const imgBuffer = await srcFile.async('nodebuffer')
+      targetZip.file(`word/${newTargetPath}`, imgBuffer)
 
-        relIdMap.set(oldId, newId)
-      }
+      const cleanExt = ext.replace(/^\./, '').toLowerCase()
+      ensureContentTypeDefault(targetTypesDoc, cleanExt, cleanExt === 'jpg' ? 'image/jpeg' : `image/${cleanExt}`)
+
+      const newRel = targetRelsDoc.createElement('Relationship')
+      newRel.setAttribute('Id', newId)
+      newRel.setAttribute('Type', type)
+      newRel.setAttribute('Target', newTargetPath)
+      targetRelsDoc.documentElement.appendChild(newRel)
+      relIdMap.set(oldId, newId)
+    } else if (isChart) {
+      const newTargetPath = `charts/auth_chart_${maxRId}.xml`
+      const targetChartZipPath = `word/${newTargetPath}`
+      const chartBuffer = await srcFile.async('nodebuffer')
+      targetZip.file(targetChartZipPath, chartBuffer)
+
+      const contentType =
+        getAuthorOverrideContentType(authorTypesDoc, authorSrcPath) ||
+        (type.includes('chartEx')
+          ? 'application/vnd.ms-office.chartex+xml'
+          : 'application/vnd.openxmlformats-officedocument.drawingml.chart+xml')
+      ensureContentTypeOverride(targetTypesDoc, targetChartZipPath, contentType)
+
+      await copyChartSubParts({
+        authorZip,
+        targetZip,
+        authorChartPath: authorSrcPath,
+        targetChartPath: targetChartZipPath,
+        chartIndex: maxRId,
+        authorTypesDoc,
+        targetTypesDoc,
+        parser,
+        serializer,
+      })
+
+      const newRel = targetRelsDoc.createElement('Relationship')
+      newRel.setAttribute('Id', newId)
+      newRel.setAttribute('Type', type)
+      newRel.setAttribute('Target', newTargetPath)
+      targetRelsDoc.documentElement.appendChild(newRel)
+      relIdMap.set(oldId, newId)
     }
   }
 
@@ -859,15 +1031,8 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
       continue
     }
 
-    // Update image embed references with new rel IDs
-    const blips = child.getElementsByTagNameNS('*', 'blip')
-    for (let i = 0; i < blips.length; i++) {
-      const blip = blips[i]
-      const oldEmbed = blip.getAttributeNS(R_NS, 'embed') || blip.getAttribute('r:embed')
-      if (oldEmbed && relIdMap.has(oldEmbed)) {
-        blip.setAttribute('r:embed', relIdMap.get(oldEmbed))
-      }
-    }
+    // Update image, chart, and VML embed/id references with new rel IDs
+    remapAuthorRelationships(child, relIdMap)
 
     bodyElements.push(child)
   }
@@ -887,6 +1052,7 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
     for (const elem of fallbackList) {
       sanitizeAuthorBodyElement(authorDoc, elem)
       if (!isElementEmpty(elem)) {
+        remapAuthorRelationships(elem, relIdMap)
         bodyElements.push(elem)
       }
     }

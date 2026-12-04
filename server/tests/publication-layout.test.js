@@ -7,6 +7,7 @@ import {
   sanitizeAndFitTables,
   enforceGlobalFont,
 } from '../src/modules/publications/publication-docx.renderer.js'
+import { convertDocxToPdf } from '../src/modules/publications/document-converter.js'
 
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 
@@ -330,4 +331,89 @@ describe('Publication DOCX Layout, Typography, Tables & Metadata Hardening', () 
     const scaledExtent = Array.from(extent).find((e) => parseInt(e.getAttribute('cx') || '0', 10) > 2000000 && parseInt(e.getAttribute('cx') || '0', 10) <= 2700000)
     expect(scaledExtent).toBeDefined()
   })
+
+  it('copies embedded OpenXML charts, sub-parts, Content_Types, and remaps c:chart r:id so charts render in PDF', async () => {
+    const zip = new JSZip()
+    zip.file(
+      '[Content_Types].xml',
+      `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+        <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+        <Default Extension="xml" ContentType="application/xml"/>
+        <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+        <Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>
+        <Override PartName="/word/charts/colors1.xml" ContentType="application/vnd.ms-office.chartcolorstyle+xml"/>
+      </Types>`
+    )
+    zip.file(
+      'word/_rels/document.xml.rels',
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>
+      </Relationships>`
+    )
+    zip.file(
+      'word/charts/_rels/chart1.xml.rels',
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2011/relationships/chartColorStyle" Target="colors1.xml"/>
+      </Relationships>`
+    )
+    zip.file('word/charts/colors1.xml', `<cs:colorStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" meth="cycle" id="10"/>`)
+    zip.file(
+      'word/charts/chart1.xml',
+      `<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <c:chart>
+          <c:plotArea>
+            <c:barChart>
+              <c:barDir val="col"/>
+              <c:grouping val="clustered"/>
+              <c:ser>
+                <c:idx val="0"/><c:order val="0"/>
+                <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>RF</c:v></c:pt><c:pt idx="1"><c:v>SVM</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                <c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>91.2</c:v></c:pt><c:pt idx="1"><c:v>89.4</c:v></c:pt></c:numCache></c:numRef></c:val>
+              </c:ser>
+            </c:barChart>
+          </c:plotArea>
+        </c:chart>
+      </c:chartSpace>`
+    )
+    zip.file(
+      'word/document.xml',
+      `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <w:body>
+          <w:p><w:r><w:t>1. Introduction</w:t></w:r></w:p>
+          <w:p><w:r><w:drawing><wp:inline><wp:extent cx="2600000" cy="1800000"/><wp:docPr id="1" name="Chart 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId99"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+          <w:p><w:r><w:t>Figure 1. Comparative Accuracy Chart</w:t></w:r></w:p>
+        </w:body>
+      </w:document>`
+    )
+
+    const authorBuf = await zip.generateAsync({ type: 'nodebuffer' })
+    const outBuf = await renderPublicationDocx({
+      sourceDocxBuffer: authorBuf,
+      context: {
+        manuscript: { id: 'm-chart-1', submission_number: 'IJIDCR-26-00501', title: 'Chart Preservation Test' },
+      },
+    })
+
+    const outZip = await JSZip.loadAsync(outBuf)
+    const chartEntries = Object.keys(outZip.files).filter((f) => /word\/charts\/auth_chart_\d+\.xml$/.test(f))
+    expect(chartEntries).toHaveLength(1)
+
+    const outRelsXml = await outZip.file('word/_rels/document.xml.rels').async('string')
+    const outTypesXml = await outZip.file('[Content_Types].xml').async('string')
+    const outDocXml = await outZip.file('word/document.xml').async('string')
+
+    const chartFileBase = chartEntries[0].replace(/^word\//, '')
+    expect(outRelsXml).toContain(chartFileBase)
+    expect(outTypesXml).toContain(`PartName="/${chartEntries[0]}"`)
+    expect(outTypesXml).toContain('application/vnd.openxmlformats-officedocument.drawingml.chart+xml')
+    expect(outTypesXml).toContain('application/vnd.ms-office.chartcolorstyle+xml')
+
+    const relMatch = outRelsXml.match(new RegExp(`Id="(rId\\d+)"[^>]*Target="${chartFileBase}"`))
+    expect(relMatch).not.toBeNull()
+    const newChartRId = relMatch[1]
+    expect(outDocXml).toContain(`r:id="${newChartRId}"`)
+
+    const pdfBuf = await convertDocxToPdf(outBuf, { originalExtension: 'docx', timeoutMs: 30000 })
+    expect(pdfBuf.subarray(0, 5).toString('utf8')).toBe('%PDF-')
+  }, 20000)
 })
