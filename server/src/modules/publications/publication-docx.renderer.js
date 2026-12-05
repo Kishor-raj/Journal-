@@ -867,8 +867,27 @@ export function isElementEmpty(element) {
 }
 
 /**
- * Scales down oversized embedded images so they fit inside a two-column width
- * (~212pt = 2,700,000 EMU) and never force large blank column/page jumps.
+ * Returns true if a paragraph contains drawing/anchor shapes and no body prose outside those shapes.
+ */
+function isDiagramAnchorParagraph(pNode) {
+  if (!pNode || pNode.localName !== 'p') return false
+  if (pNode.getElementsByTagNameNS(WP_NS, 'anchor').length === 0) return false
+  const clone = pNode.cloneNode(true)
+  for (const tag of ['drawing', 'pict']) {
+    for (const n of Array.from(clone.getElementsByTagNameNS(W_NS, tag))) {
+      if (n.parentNode) n.parentNode.removeChild(n)
+    }
+  }
+  for (const n of Array.from(clone.getElementsByTagNameNS('*', 'AlternateContent'))) {
+    if (n.parentNode) n.parentNode.removeChild(n)
+  }
+  const remaining = (clone.textContent || '').replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, '')
+  return remaining.length === 0
+}
+
+/**
+ * Scales down oversized inline embedded images so they fit inside a two-column width
+ * (~212pt = 2,700,000 EMU). Anchor diagram clusters are scaled holistically by normalizeDiagramClusters.
  */
 function constrainOversizedDrawings(element) {
   const MAX_COL_CX = 2700000 // ~212.6pt in EMUs (fits 2-col width cleanly)
@@ -876,31 +895,25 @@ function constrainOversizedDrawings(element) {
 
   const drawings = Array.from(element.getElementsByTagNameNS(W_NS, 'drawing'))
   for (const drawing of drawings) {
-    for (const boxTag of ['inline', 'anchor']) {
-      const boxes = Array.from(drawing.getElementsByTagNameNS(WP_NS, boxTag))
-      for (const box of boxes) {
-        if (boxTag === 'anchor') {
-          box.setAttribute('distT', '76200')
-          box.setAttribute('distB', '76200')
-        }
-        const extent = box.getElementsByTagNameNS(WP_NS, 'extent')[0]
-        if (!extent) continue
-        const cx = parseInt(extent.getAttribute('cx') || '0', 10)
-        const cy = parseInt(extent.getAttribute('cy') || '0', 10)
-        if (cx <= 0 || cy <= 0) continue
+    const boxes = Array.from(drawing.getElementsByTagNameNS(WP_NS, 'inline'))
+    for (const box of boxes) {
+      const extent = box.getElementsByTagNameNS(WP_NS, 'extent')[0]
+      if (!extent) continue
+      const cx = parseInt(extent.getAttribute('cx') || '0', 10)
+      const cy = parseInt(extent.getAttribute('cy') || '0', 10)
+      if (cx <= 0 || cy <= 0) continue
 
-        const scale = Math.min(1, MAX_COL_CX / cx, MAX_COL_CY / cy)
-        if (scale < 1) {
-          const newCx = Math.round(cx * scale)
-          const newCy = Math.round(cy * scale)
-          extent.setAttribute('cx', String(newCx))
-          extent.setAttribute('cy', String(newCy))
-          const innerExts = Array.from(drawing.getElementsByTagNameNS(A_NS, 'ext'))
-          for (const innerExt of innerExts) {
-            if (innerExt.getAttribute('cx') === String(cx) && innerExt.getAttribute('cy') === String(cy)) {
-              innerExt.setAttribute('cx', String(newCx))
-              innerExt.setAttribute('cy', String(newCy))
-            }
+      const scale = Math.min(1, MAX_COL_CX / cx, MAX_COL_CY / cy)
+      if (scale < 1) {
+        const newCx = Math.round(cx * scale)
+        const newCy = Math.round(cy * scale)
+        extent.setAttribute('cx', String(newCx))
+        extent.setAttribute('cy', String(newCy))
+        const innerExts = Array.from(drawing.getElementsByTagNameNS(A_NS, 'ext'))
+        for (const innerExt of innerExts) {
+          if (innerExt.getAttribute('cx') === String(cx) && innerExt.getAttribute('cy') === String(cy)) {
+            innerExt.setAttribute('cx', String(newCx))
+            innerExt.setAttribute('cy', String(newCy))
           }
         }
       }
@@ -969,6 +982,64 @@ export function sanitizeAuthorBodyElement(doc, element) {
 }
 
 /**
+ * Extracts abstract and keywords from author DOCX front-matter as fallback when DB fields are empty.
+ */
+function extractAuthorFrontMatter(authorDoc) {
+  const result = { abstract: '', keywordsLine: '' }
+  if (!authorDoc) return result
+  const authorBody = authorDoc.getElementsByTagNameNS(W_NS, 'body')[0]
+  if (!authorBody) return result
+
+  const children = Array.from(authorBody.childNodes).filter((n) => n.nodeType === 1)
+  let inAbstract = false
+  const abstractParts = []
+
+  for (const child of children) {
+    const tagName = child.localName || child.nodeName.split(':').pop()
+    if (tagName === 'sectPr') continue
+    const text = (child.textContent || '').trim()
+    if (!text) continue
+    const lower = text.toLowerCase()
+
+    if (/^keywords?\s*[:.\-]/i.test(text)) {
+      result.keywordsLine = text
+      break
+    }
+
+    if (
+      lower.startsWith('1. ') ||
+      lower.startsWith('1 ') ||
+      lower === 'introduction' ||
+      lower.startsWith('1. introduction') ||
+      lower === 'preamble' ||
+      lower.startsWith('1. preamble') ||
+      lower.startsWith('section 1')
+    ) {
+      break
+    }
+
+    if (/^abstract\s*$/i.test(text)) {
+      inAbstract = true
+      continue
+    }
+
+    const inlineAbs = text.match(/^abstract\s*[:.\-]\s*(.+)/i)
+    if (inlineAbs) {
+      inAbstract = true
+      abstractParts.push(inlineAbs[1].trim())
+      continue
+    }
+
+    if (inAbstract) {
+      abstractParts.push(text)
+    }
+  }
+
+  result.abstract = abstractParts.join(' ').trim()
+  return result
+}
+
+/**
  * Extracts body paragraphs, headings, tables, and figures from author document,
  * stripping front-matter (title, authors, abstract, keywords) to prevent duplicate titles,
  * and sanitizing breaks to ensure two-column layout does not produce empty column spaces.
@@ -982,12 +1053,14 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
   if (!authorBody) return []
 
   const titleText = context.manuscript?.title || ''
+  const abstractText = context.manuscript?.abstract || ''
 
   const children = Array.from(authorBody.childNodes).filter((n) => n.nodeType === 1) // Element nodes
   const bodyElements = []
   let reachedMainContent = false
 
-  for (const child of children) {
+  for (let idx = 0; idx < children.length; idx++) {
+    const child = children[idx]
     const tagName = child.localName || child.nodeName.split(':').pop()
 
     // Skip top-level section properties (we use template's section structure)
@@ -995,8 +1068,11 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
 
     const text = (child.textContent || '').trim()
 
-    // If this paragraph matches the manuscript title, skip it unconditionally to prevent duplicate titles
+    // If this paragraph matches the manuscript title or abstract, skip it unconditionally to prevent duplicates
     if (titleText && isMatchingTitle(text, titleText)) {
+      continue
+    }
+    if (abstractText && isMatchingTitle(text, abstractText)) {
       continue
     }
 
@@ -1014,7 +1090,10 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
         lower.startsWith('1. background') ||
         lower === 'background' ||
         lower.startsWith('1. overview') ||
-        lower === 'overview'
+        lower === 'overview' ||
+        lower === 'preamble' ||
+        lower.startsWith('preamble:') ||
+        lower.startsWith('1. preamble')
       ) {
         reachedMainContent = true
       } else {
@@ -1026,9 +1105,19 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
     // Sanitize element to eliminate stray column/page breaks and embedded sectPr
     sanitizeAuthorBodyElement(authorDoc, child)
 
-    // Skip all empty spacer paragraphs so two-column layout flows tightly without blank vertical holes
+    // Preserve empty spacer paragraphs ONLY when positioned directly between consecutive anchor-diagram paragraphs
+    // so multi-paragraph floating diagram coordinates retain their exact vertical offsets
     if (isElementEmpty(child)) {
-      continue
+      const prevEl = bodyElements[bodyElements.length - 1]
+      const nextRawEl = children[idx + 1]
+      const insideAnchorDiagram =
+        prevEl &&
+        nextRawEl &&
+        isDiagramAnchorParagraph(prevEl) &&
+        nextRawEl.getElementsByTagNameNS(WP_NS, 'anchor').length > 0
+      if (!insideAnchorDiagram) {
+        continue
+      }
     }
 
     // Update image, chart, and VML embed/id references with new rel IDs
@@ -1037,16 +1126,17 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
     bodyElements.push(child)
   }
 
-  // If we never hit an 'Introduction' marker, treat non-empty elements as body but filter out title and front-matter
+  // If we never hit a main-content marker, treat non-empty elements as body but filter out title and front-matter
   if (bodyElements.length === 0 && children.length > 0) {
     const fallbackList = children.filter((n) => {
       const tagName = n.localName || n.nodeName.split(':').pop()
       if (tagName === 'sectPr') return false
       const text = (n.textContent || '').trim()
-      if (!text) return false
+      if (!text && n.getElementsByTagNameNS(WP_NS, 'anchor').length === 0 && n.getElementsByTagNameNS(W_NS, 'drawing').length === 0) return false
       if (titleText && isMatchingTitle(text, titleText)) return false
+      if (abstractText && isMatchingTitle(text, abstractText)) return false
       const lower = text.toLowerCase()
-      if (lower.startsWith('abstract') || lower.startsWith('keywords:') || lower.startsWith('correspondence')) return false
+      if (/^abstract\b/i.test(lower) || lower.startsWith('keywords:') || lower.startsWith('keyword:') || lower.startsWith('correspondence')) return false
       return true
     })
     for (const elem of fallbackList) {
@@ -1175,6 +1265,13 @@ function ensureAcademicTableBorders(doc, tblPr, prefix) {
 
 function ensureTableRowBreakRules(doc, tbl) {
   const rows = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tr')).filter((tr) => tr.parentNode === tbl)
+  if (rows.length === 0) return
+
+  const firstRowEmpty = (rows[0].textContent || '').trim().length === 0
+  const isSmallVisualGrid = firstRowEmpty && rows.length <= 6
+
+  let inHeaderBlock = !firstRowEmpty && rows.length >= 2
+
   for (let rIdx = 0; rIdx < rows.length; rIdx++) {
     const tr = rows[rIdx]
     const prefix = tr.prefix || 'w'
@@ -1188,8 +1285,26 @@ function ensureTableRowBreakRules(doc, tbl) {
       trPr.appendChild(doc.createElementNS(W_NS, `${prefix}:cantSplit`))
     }
 
-    if (rIdx === 0 && rows.length >= 2 && !trPr.getElementsByTagNameNS(W_NS, 'tblHeader')[0]) {
+    if (rIdx > 0 && inHeaderBlock) {
+      // Continue header block ONLY if this row has a vMerge continuation (without val="restart") from row 0
+      const vMerges = Array.from(tr.getElementsByTagNameNS(W_NS, 'vMerge'))
+      const continuesHeader = vMerges.some((vm) => {
+        const val = vm.getAttributeNS(W_NS, 'val') || vm.getAttribute(`${prefix}:val`) || vm.getAttribute('val')
+        return !val || val === 'continue'
+      })
+      if (!continuesHeader || rIdx > 2) {
+        inHeaderBlock = false
+      }
+    }
+
+    if (inHeaderBlock && !trPr.getElementsByTagNameNS(W_NS, 'tblHeader')[0]) {
       trPr.appendChild(doc.createElementNS(W_NS, `${prefix}:tblHeader`))
+    }
+
+    if (isSmallVisualGrid && rIdx < rows.length - 1) {
+      for (const cellP of Array.from(tr.getElementsByTagNameNS(W_NS, 'p'))) {
+        ensureParagraphKeep(doc, cellP, { keepNext: true, keepLines: true })
+      }
     }
   }
 }
@@ -1334,6 +1449,19 @@ export function sanitizeAndFitTables(doc, maxColumnWidthDxa = 4950) {
         }
 
         if (shouldScale && gridCols.length >= 4) {
+          let cellMar = tblPr.getElementsByTagNameNS(W_NS, 'tblCellMar')[0]
+          if (!cellMar) {
+            cellMar = doc.createElementNS(W_NS, `${prefix}:tblCellMar`)
+            tblPr.appendChild(cellMar)
+          }
+          while (cellMar.firstChild) cellMar.removeChild(cellMar.firstChild)
+          for (const [side, val] of [['top', '45'], ['left', '45'], ['bottom', '45'], ['right', '45']]) {
+            const sideEl = doc.createElementNS(W_NS, `${prefix}:${side}`)
+            sideEl.setAttributeNS(W_NS, `${prefix}:w`, val)
+            sideEl.setAttributeNS(W_NS, `${prefix}:type`, 'dxa')
+            cellMar.appendChild(sideEl)
+          }
+
           const runs = Array.from(tc.getElementsByTagNameNS(W_NS, 'r'))
           for (const r of runs) {
             const rPr = r.getElementsByTagNameNS(W_NS, 'rPr')[0]
@@ -1799,6 +1927,17 @@ function isInsideTableCell(node) {
   return false
 }
 
+function isInsideTextBox(node) {
+  let curr = node?.parentNode
+  while (curr) {
+    if (curr.nodeType === 1 && (curr.localName === 'txbxContent' || curr.localName === 'pict')) {
+      return true
+    }
+    curr = curr.parentNode
+  }
+  return false
+}
+
 function isDisplayMathOnlyParagraph(pNode) {
   if (pNode.getElementsByTagNameNS(M_NS, 'oMathPara').length > 0) return true
   if (pNode.getElementsByTagNameNS(M_NS, 'oMath').length === 0) return false
@@ -1892,9 +2031,16 @@ function normalizeImportedBodyTypography(doc, importedNodes) {
   }
 
   for (const p of paragraphs) {
+    if (isInsideTextBox(p)) continue
     const inTableCell = isInsideTableCell(p)
-    const isHeading = !inTableCell && isHeadingParagraph(p)
+    const isDiagramAnchor = !inTableCell && isDiagramAnchorParagraph(p)
+    const isHeading = !inTableCell && !isDiagramAnchor && isHeadingParagraph(p)
     const targetHalfPoints = isHeading ? 22 : 20 // 11pt for headings, 10pt for body
+
+    if (isDiagramAnchor) {
+      setParagraphSpacing(doc, p, { before: 0, after: 0, line: 240, lineRule: 'auto' })
+      continue
+    }
 
     if (isHeading) {
       setParagraphJustification(doc, p, 'left')
@@ -1962,6 +2108,487 @@ function isCaptionParagraph(pNode) {
   if (/caption/i.test(styleVal)) return true
   const text = (pNode.textContent || '').trim()
   return /^(?:Fig(?:ure)?\.?|Table|Algorithm)\s+\d+[:.\s-]/i.test(text)
+}
+
+function createContinuousSectionBreakParagraph(doc, templateSectPr, colsNum) {
+  const prefix = doc.documentElement?.prefix || 'w'
+  const p = doc.createElementNS(W_NS, `${prefix}:p`)
+  const pPr = doc.createElementNS(W_NS, `${prefix}:pPr`)
+  const spacing = doc.createElementNS(W_NS, `${prefix}:spacing`)
+  spacing.setAttributeNS(W_NS, `${prefix}:before`, '0')
+  spacing.setAttributeNS(W_NS, `${prefix}:after`, '0')
+  spacing.setAttributeNS(W_NS, `${prefix}:line`, '20')
+  spacing.setAttributeNS(W_NS, `${prefix}:lineRule`, 'exact')
+  pPr.appendChild(spacing)
+
+  const sp = templateSectPr.cloneNode(true)
+  const spPrefix = sp.prefix || prefix
+  let typeEl = sp.getElementsByTagNameNS(W_NS, 'type')[0]
+  if (!typeEl) {
+    typeEl = doc.createElementNS(W_NS, `${spPrefix}:type`)
+    sp.insertBefore(typeEl, sp.firstChild)
+  }
+  typeEl.setAttributeNS(W_NS, `${spPrefix}:val`, 'continuous')
+
+  let colsEl = sp.getElementsByTagNameNS(W_NS, 'cols')[0]
+  if (!colsEl) {
+    colsEl = doc.createElementNS(W_NS, `${spPrefix}:cols`)
+    sp.appendChild(colsEl)
+  }
+  colsEl.setAttributeNS(W_NS, `${spPrefix}:num`, String(colsNum))
+  if (colsNum > 1) {
+    colsEl.setAttributeNS(W_NS, `${spPrefix}:space`, '360')
+  }
+  while (colsEl.firstChild) colsEl.removeChild(colsEl.firstChild)
+
+  pPr.appendChild(sp)
+
+  const rPr = doc.createElementNS(W_NS, `${prefix}:rPr`)
+  const sz = doc.createElementNS(W_NS, `${prefix}:sz`)
+  sz.setAttributeNS(W_NS, `${prefix}:val`, '2')
+  rPr.appendChild(sz)
+  pPr.appendChild(rPr)
+
+  p.appendChild(pPr)
+  return p
+}
+
+function scaleAnchorClusterUniformly(doc, clusterParas, shiftX, scale, stepEmu) {
+  // 1. Apply uniform X/Y offset & extent scaling across all anchors in the cluster
+  const meta = []
+  for (let k = 0; k < clusterParas.length; k++) {
+    const p = clusterParas[k]
+    const anchors = Array.from(p.getElementsByTagNameNS(WP_NS, 'anchor'))
+    for (const anchor of anchors) {
+      const posH = anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0]
+      let x0 = 0
+      if (posH) {
+        posH.setAttribute('relativeFrom', 'column')
+        const offH = posH.getElementsByTagNameNS(WP_NS, 'posOffset')[0]
+        if (offH) {
+          const val = parseInt(offH.textContent || '0', 10)
+          x0 = Math.round((val + shiftX) * scale)
+          if (shiftX > 0 || scale < 0.999) offH.textContent = String(x0)
+        }
+      }
+      const posV = anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0]
+      let offVVal = 0
+      if (posV) {
+        const offV = posV.getElementsByTagNameNS(WP_NS, 'posOffset')[0]
+        if (offV) {
+          const val = parseInt(offV.textContent || '0', 10)
+          offVVal = Math.round(val * scale)
+          if (scale < 0.999) offV.textContent = String(offVVal)
+        }
+      }
+      const extent = anchor.getElementsByTagNameNS(WP_NS, 'extent')[0]
+      let cx = 0
+      let cy = 0
+      if (extent) {
+        const origCx = parseInt(extent.getAttribute('cx') || '0', 10)
+        const origCy = parseInt(extent.getAttribute('cy') || '0', 10)
+        cx = Math.round(origCx * scale)
+        cy = Math.round(origCy * scale)
+        if (scale < 0.999) {
+          extent.setAttribute('cx', String(cx))
+          extent.setAttribute('cy', String(cy))
+          for (const innerExt of Array.from(anchor.getElementsByTagNameNS(A_NS, 'ext'))) {
+            if (innerExt.getAttribute('cx') === String(origCx) && innerExt.getAttribute('cy') === String(origCy)) {
+              innerExt.setAttribute('cx', String(cx))
+              innerExt.setAttribute('cy', String(cy))
+            }
+          }
+        }
+      }
+
+      // Scale and compact diagram textbox labels so wider EB Garamond metrics never clip inside AutoShapes
+      const textScale = Math.min(scale, 0.75)
+      for (const rPr of Array.from(anchor.getElementsByTagNameNS(A_NS, 'rPr'))) {
+        const sz = parseInt(rPr.getAttribute('sz') || '0', 10)
+        if (sz > 0) rPr.setAttribute('sz', String(Math.max(600, Math.round(sz * textScale))))
+      }
+      for (const wRun of Array.from(anchor.getElementsByTagNameNS(W_NS, 'r'))) {
+        const rPr = wRun.getElementsByTagNameNS(W_NS, 'rPr')[0]
+        const szEl = rPr?.getElementsByTagNameNS(W_NS, 'sz')[0]
+        const curSz = parseInt(szEl?.getAttributeNS(W_NS, 'val') || szEl?.getAttribute('w:val') || '0', 10)
+        const scaledSz = Math.max(12, Math.floor((curSz > 0 ? curSz : 20) * textScale))
+        setRunFontSize(doc, wRun, scaledSz)
+      }
+      for (const txbxP of Array.from(anchor.getElementsByTagNameNS(W_NS, 'p'))) {
+        setParagraphSpacing(doc, txbxP, { before: 0, after: 0, line: 210, lineRule: 'auto' })
+      }
+
+      const y0 = k * stepEmu + offVVal
+      const runNode = anchor.parentNode?.parentNode?.parentNode?.localName === 'r'
+        ? anchor.parentNode.parentNode.parentNode
+        : anchor.parentNode?.parentNode?.localName === 'r'
+          ? anchor.parentNode.parentNode
+          : null
+      meta.push({ p, anchor, runNode, x0, y0, x1: x0 + cx, y1: y0 + cy, area: cx * cy, rh: parseInt(anchor.getAttribute('relativeHeight') || '0', 10) })
+    }
+  }
+
+  // 2. Ensure enclosing container boxes sit behind child shapes (behindDoc="1" + painted first per paragraph)
+  for (const m of meta) {
+    if (m.area <= 0) continue
+    let enclosed = 0
+    for (const other of meta) {
+      if (other === m || other.area >= m.area) continue
+      const cxMid = (other.x0 + other.x1) / 2
+      const cyMid = (other.y0 + other.y1) / 2
+      if (cxMid >= m.x0 && cxMid <= m.x1 && cyMid >= m.y0 && cyMid <= m.y1) {
+        enclosed++
+      }
+    }
+    if (enclosed >= 2) {
+      m.anchor.setAttribute('behindDoc', '1')
+      m.isContainer = true
+    }
+  }
+
+  for (const p of clusterParas) {
+    const pMeta = meta.filter((m) => m.p === p && m.runNode && m.runNode.parentNode === p)
+    if (pMeta.length <= 1) continue
+    pMeta.sort((a, b) => {
+      if (Boolean(a.isContainer) !== Boolean(b.isContainer)) return a.isContainer ? -1 : 1
+      return a.rh - b.rh
+    })
+    for (const m of pMeta) {
+      p.appendChild(m.runNode)
+    }
+  }
+}
+
+/**
+ * Normalizes multi-shape floating Word diagram clusters:
+ * - Spans diagrams wider than 1 column across a continuous 1-column full-width section
+ * - Uniformly scales cluster coordinates & boxes if wider than printable page width
+ * - Keeps all cluster paragraphs attached without page splits and adds vertical clearance before the caption
+ */
+function normalizeDiagramClusters(doc, body) {
+  if (!doc || !body) return
+  const sectPrNodes = body.getElementsByTagNameNS(W_NS, 'sectPr')
+  const finalSectPr = sectPrNodes[sectPrNodes.length - 1]
+  if (!finalSectPr) return
+
+  const children = Array.from(body.childNodes).filter((n) => n.nodeType === 1)
+  // Find body start after the Section 2 -> Section 3 transition
+  let bodyStartIdx = 0
+  for (let i = 0; i < children.length; i++) {
+    if (children[i].localName === 'p' && children[i].getElementsByTagNameNS(W_NS, 'sectPr').length > 0) {
+      bodyStartIdx = i + 1
+    }
+  }
+
+  const MAX_COL_WIDTH_EMU = 2850000 // ~224pt single-column threshold
+  const MAX_FULL_WIDTH_EMU = 6100000 // ~480pt full two-column printable width
+
+  let i = bodyStartIdx
+  while (i < children.length) {
+    if (!isDiagramAnchorParagraph(children[i])) {
+      i++
+      continue
+    }
+
+    let endIdx = i
+    let j = i + 1
+    while (j < children.length) {
+      if (isDiagramAnchorParagraph(children[j])) {
+        endIdx = j
+        j++
+        continue
+      }
+      const isBlankSpacer =
+        children[j].localName === 'p' &&
+        isElementEmpty(children[j]) &&
+        children[j].getElementsByTagNameNS(W_NS, 'sectPr').length === 0
+      if (isBlankSpacer) {
+        let look = j + 1
+        while (look < children.length && children[look].localName === 'p' && isElementEmpty(children[look])) {
+          look++
+        }
+        if (look < children.length && isDiagramAnchorParagraph(children[look])) {
+          endIdx = look
+          j = look + 1
+          continue
+        }
+      }
+      break
+    }
+
+    const clusterParas = children.slice(i, endIdx + 1)
+    let minX = Infinity
+    let maxX = -Infinity
+    let anchorCount = 0
+
+    for (const p of clusterParas) {
+      for (const anchor of Array.from(p.getElementsByTagNameNS(WP_NS, 'anchor'))) {
+        anchorCount++
+        const ext = anchor.getElementsByTagNameNS(WP_NS, 'extent')[0]
+        const cx = parseInt(ext?.getAttribute('cx') || '0', 10)
+        const posH = anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0]
+        const relH = posH?.getAttribute('relativeFrom') || 'column'
+        const offHEl = posH?.getElementsByTagNameNS(WP_NS, 'posOffset')[0]
+        let offH = parseInt(offHEl?.textContent || '0', 10)
+        if (relH === 'page' && offH > 594360 && offHEl) {
+          offH -= 594360
+          offHEl.textContent = String(offH)
+          posH.setAttribute('relativeFrom', 'column')
+        }
+        if (offH < minX) minX = offH
+        if (offH + cx > maxX) maxX = offH + cx
+      }
+    }
+
+    if (anchorCount === 0) {
+      i = endIdx + 1
+      continue
+    }
+
+    const effectiveMinX = isFinite(minX) ? Math.min(minX, 0) : 0
+    const spanWidth = Math.max(0, maxX - effectiveMinX)
+    const isWide = spanWidth > MAX_COL_WIDTH_EMU
+    const targetWidth = isWide ? MAX_FULL_WIDTH_EMU : MAX_COL_WIDTH_EMU
+    const shiftX = effectiveMinX < 0 ? -effectiveMinX : 0
+    const scale = spanWidth > targetWidth ? targetWidth / spanWidth : 1
+
+    // Scale vertical step per anchor paragraph in lockstep with shape scale so multi-paragraph diagrams keep alignment
+    const stepTwips = Math.max(20, Math.round(276 * scale))
+    const LINE_HEIGHT_EMU = stepTwips * 635
+    scaleAnchorClusterUniformly(doc, clusterParas, shiftX, scale, LINE_HEIGHT_EMU)
+    let maxBottomFromStart = 0
+    for (let k = 0; k < clusterParas.length; k++) {
+      const pTopApprox = k * LINE_HEIGHT_EMU
+      for (const anchor of Array.from(clusterParas[k].getElementsByTagNameNS(WP_NS, 'anchor'))) {
+        const ext = anchor.getElementsByTagNameNS(WP_NS, 'extent')[0]
+        const cy = parseInt(ext?.getAttribute('cy') || '0', 10)
+        const posV = anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0]
+        const offV = parseInt(posV?.getElementsByTagNameNS(WP_NS, 'posOffset')[0]?.textContent || '0', 10)
+        const bottom = pTopApprox + offV + cy
+        if (bottom > maxBottomFromStart) maxBottomFromStart = bottom
+      }
+    }
+
+    const naturalEndBottom = clusterParas.length * LINE_HEIGHT_EMU
+    const extraHeightEmu = Math.max(0, maxBottomFromStart - naturalEndBottom)
+    const afterTwips = Math.ceil(extraHeightEmu / 635) + 140
+
+    for (let k = 0; k < clusterParas.length; k++) {
+      const p = clusterParas[k]
+      setParagraphSpacing(doc, p, {
+        before: 0,
+        after: k === clusterParas.length - 1 ? afterTwips : 0,
+        line: stepTwips,
+        lineRule: 'exact',
+      })
+      ensureParagraphKeep(doc, p, { keepNext: k < clusterParas.length - 1, keepLines: true })
+    }
+
+    const nextAfterCluster = children[endIdx + 1]
+    const hasCaption = nextAfterCluster && nextAfterCluster.localName === 'p' && isCaptionParagraph(nextAfterCluster)
+    if (hasCaption) {
+      ensureParagraphKeep(doc, clusterParas[clusterParas.length - 1], { keepNext: true, keepLines: true })
+      setParagraphJustification(doc, nextAfterCluster, isWide ? 'center' : 'left')
+    }
+
+    if (isWide) {
+      const firstNode = clusterParas[0]
+      const endBlockNode = hasCaption ? nextAfterCluster : clusterParas[clusterParas.length - 1]
+      const openBreak = createContinuousSectionBreakParagraph(doc, finalSectPr, 2)
+      const closeBreak = createContinuousSectionBreakParagraph(doc, finalSectPr, 1)
+      body.insertBefore(openBreak, firstNode)
+      if (endBlockNode.nextSibling) {
+        body.insertBefore(closeBreak, endBlockNode.nextSibling)
+      } else {
+        body.appendChild(closeBreak)
+      }
+    }
+
+    i = (hasCaption ? endIdx + 1 : endIdx) + 1
+  }
+}
+
+/**
+ * Splits combined multi-table captions (e.g. side-by-side "Table 3 ...   Table 4 ...")
+ * into separate caption paragraphs, pairs stacked captions directly above their matching
+ * tables, and guarantees an intervening paragraph between adjacent tables so LibreOffice
+ * never merges consecutive tables or leaks header rows across tables.
+ */
+function normalizePairedTablesAndCaptions(doc, body) {
+  if (!doc || !body) return
+
+  const isTableCaptionText = (txt) => /^Table\s+\d+\b/i.test((txt || '').trim())
+  const extractTableNum = (txt) => {
+    const m = (txt || '').trim().match(/^Table\s+(\d+)\b/i)
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER
+  }
+  const tokenizeForTableMatch = (txt) =>
+    new Set(
+      (txt || '')
+        .toLowerCase()
+        .replace(/^table\s+\d+[:.\s-]*/i, '')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter((w) => w.length >= 2)
+    )
+  const getTableHeaderText = (tbl) => {
+    const trs = Array.from(tbl.getElementsByTagNameNS(W_NS, 'tr')).slice(0, 2)
+    return trs
+      .map((tr) =>
+        Array.from(tr.getElementsByTagNameNS(W_NS, 'tc'))
+          .map((tc) => (tc.textContent || '').replace(/\s+/g, ' ').trim())
+          .join(' ')
+      )
+      .join(' ')
+  }
+
+  // Pass 1: Split single paragraphs holding multiple whitespace/tab-separated "Table N ..." captions
+  const initialParas = Array.from(body.childNodes).filter((n) => n.nodeType === 1 && n.localName === 'p')
+  for (const p of initialParas) {
+    if (hasVisualFigure(p) || p.getElementsByTagNameNS(W_NS, 'sectPr').length > 0) continue
+    const rawText = p.textContent || ''
+    const trimmed = rawText.replace(/\s+/g, ' ').trim()
+    if (!isTableCaptionText(trimmed)) continue
+
+    const segments = rawText
+      .trim()
+      .split(/(?:\s{2,}|\t)+(?=Table\s+\d+\b)/i)
+      .map((s) => s.replace(/\s+/g, ' ').trim())
+      .filter((s) => isTableCaptionText(s))
+
+    const runs = Array.from(p.getElementsByTagNameNS(W_NS, 'r'))
+    if (segments.length <= 1) {
+      // Strip wide left padding spaces used for side-by-side table alignment
+      if (/^\s{3,}Table\s+\d+/i.test(rawText) && runs.length > 0) {
+        setText(doc, runs[0], trimmed)
+        for (let r = 1; r < runs.length; r++) setText(doc, runs[r], '')
+      }
+      continue
+    }
+
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      const targetP = sIdx === segments.length - 1 ? p : p.cloneNode(true)
+      const tRuns = Array.from(targetP.getElementsByTagNameNS(W_NS, 'r'))
+      if (tRuns.length > 0) {
+        setText(doc, tRuns[0], segments[sIdx])
+        for (let r = 1; r < tRuns.length; r++) setText(doc, tRuns[r], '')
+      }
+      if (targetP !== p) {
+        body.insertBefore(targetP, p)
+      }
+    }
+  }
+
+  // Pass 2: Reorder stacked caption batches [cap1, cap2, ...] + [tbl1, tbl2, ...] into [cap(i), tbl(i), ...]
+  const children = Array.from(body.childNodes).filter((n) => n.nodeType === 1)
+  let i = 0
+  while (i < children.length) {
+    const el = children[i]
+    if (el.localName !== 'p' || !isTableCaptionText(el.textContent)) {
+      i++
+      continue
+    }
+
+    const captions = []
+    const spacers = []
+    let k = i
+    while (k < children.length) {
+      const cur = children[k]
+      if (cur.localName === 'p' && isTableCaptionText(cur.textContent)) {
+        captions.push(cur)
+        k++
+      } else if (cur.localName === 'p' && isElementEmpty(cur) && cur.getElementsByTagNameNS(W_NS, 'sectPr').length === 0) {
+        spacers.push(cur)
+        k++
+      } else {
+        break
+      }
+    }
+
+    const tables = []
+    while (k < children.length) {
+      const cur = children[k]
+      if (cur.localName === 'tbl') {
+        tables.push(cur)
+        k++
+      } else if (cur.localName === 'p' && isElementEmpty(cur) && cur.getElementsByTagNameNS(W_NS, 'sectPr').length === 0) {
+        spacers.push(cur)
+        k++
+      } else {
+        break
+      }
+    }
+
+    if (captions.length >= 2 && tables.length >= 2) {
+      const sortedCaptions = [...captions].sort((a, b) => extractTableNum(a.textContent) - extractTableNum(b.textContent))
+      const availableTables = [...tables]
+      const anchorNext = k < children.length ? children[k] : null
+
+      for (const sp of spacers) {
+        if (sp.parentNode === body) body.removeChild(sp)
+      }
+      for (const cap of sortedCaptions) {
+        if (cap.parentNode === body) body.removeChild(cap)
+      }
+      for (const tbl of availableTables) {
+        if (tbl.parentNode === body) body.removeChild(tbl)
+      }
+
+      const pairs = []
+      const remaining = [...availableTables]
+      for (const cap of sortedCaptions) {
+        const capTokens = tokenizeForTableMatch(cap.textContent)
+        let bestIdx = 0
+        let bestScore = -1
+        for (let tIdx = 0; tIdx < remaining.length; tIdx++) {
+          const tblTokens = tokenizeForTableMatch(getTableHeaderText(remaining[tIdx]))
+          let overlap = 0
+          for (const tok of capTokens) {
+            if (tblTokens.has(tok)) overlap++
+          }
+          if (overlap > bestScore) {
+            bestScore = overlap
+            bestIdx = tIdx
+          }
+        }
+        const matchedTbl = remaining.length > 0 ? remaining.splice(bestIdx, 1)[0] : null
+        pairs.push({ cap, tbl: matchedTbl })
+      }
+      for (const leftoverTbl of remaining) {
+        pairs.push({ cap: null, tbl: leftoverTbl })
+      }
+
+      const insertNode = (node) => {
+        if (!node) return
+        if (anchorNext && anchorNext.parentNode === body) {
+          body.insertBefore(node, anchorNext)
+        } else {
+          body.appendChild(node)
+        }
+      }
+      for (const { cap, tbl } of pairs) {
+        insertNode(cap)
+        insertNode(tbl)
+      }
+      i = k
+      continue
+    }
+
+    i++
+  }
+
+  // Pass 3: Never leave two <w:tbl> siblings back-to-back without an intervening <w:p>
+  const afterPairChildren = Array.from(body.childNodes).filter((n) => n.nodeType === 1)
+  const prefix = doc.documentElement?.prefix || 'w'
+  for (let idx = 1; idx < afterPairChildren.length; idx++) {
+    if (afterPairChildren[idx].localName === 'tbl' && afterPairChildren[idx - 1].localName === 'tbl') {
+      const sepP = doc.createElementNS(W_NS, `${prefix}:p`)
+      setParagraphSpacing(doc, sepP, { before: 40, after: 40, line: 20, lineRule: 'exact' })
+      setParagraphFontSize(doc, sepP, 2)
+      body.insertBefore(sepP, afterPairChildren[idx])
+    }
+  }
 }
 
 /**
@@ -2092,6 +2719,11 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
   const parser = new DOMParser()
   const serializer = new XMLSerializer()
 
+  // Inspect author front-matter as fallback for abstract/keywords if DB fields are empty
+  const authorDocXmlForMeta = await authorZip.file('word/document.xml')?.async('string')
+  const authorDocForMeta = authorDocXmlForMeta ? parser.parseFromString(authorDocXmlForMeta, 'text/xml') : null
+  const authorFrontMatter = extractAuthorFrontMatter(authorDocForMeta)
+
   // 1. Load template XML parts
   const docXmlStr = await targetZip.file('word/document.xml').async('string')
   const relsXmlStr = await targetZip.file('word/_rels/document.xml.rels').async('string')
@@ -2100,14 +2732,29 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
   let fontTableXmlStr = await targetZip.file('word/fontTable.xml')?.async('string')
 
   const doc = parser.parseFromString(docXmlStr, 'text/xml')
+  const docRoot = doc.documentElement
+  if (docRoot) {
+    const XMLNS_URI = 'http://www.w3.org/2000/xmlns/'
+    const requiredNamespaces = {
+      wpc: 'http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas',
+      wpg: 'http://schemas.microsoft.com/office/word/2010/wordprocessingGroup',
+      wps: 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape',
+      wp14: 'http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing',
+      wp: WP_NS,
+      a: A_NS,
+      mc: 'http://schemas.openxmlformats.org/markup-compatibility/2006',
+    }
+    for (const [prefix, uri] of Object.entries(requiredNamespaces)) {
+      if (!docRoot.hasAttribute(`xmlns:${prefix}`)) {
+        docRoot.setAttributeNS(XMLNS_URI, `xmlns:${prefix}`, uri)
+      }
+    }
+  }
   const relsDoc = parser.parseFromString(relsXmlStr, 'text/xml')
   const typesDoc = parser.parseFromString(typesXmlStr, 'text/xml')
 
   // 2. Copy author images & relationships
   const relIdMap = await copyAuthorMedia(authorZip, targetZip, relsDoc, typesDoc)
-
-  // 3. Extract author body elements (pass context to filter out front-matter and prevent duplicate title)
-  const extractedElements = await extractAuthorBodyElements(authorZip, relIdMap, parser, context)
 
   // 4. Map publication metadata
   const {
@@ -2116,6 +2763,14 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
     authors = [],
     dates = {},
   } = context
+
+  const effectiveAbstract = (manuscript.abstract || '').trim() || authorFrontMatter.abstract || ''
+
+  // 3. Extract author body elements (pass resolved abstract so it is never duplicated into article body)
+  const extractedElements = await extractAuthorBodyElements(authorZip, relIdMap, parser, {
+    ...context,
+    manuscript: { ...manuscript, abstract: effectiveAbstract },
+  })
 
   // Map Subject/Category field (e.g. 'Original Research', 'Review Article', 'Case Study')
   // Priority: category_name / category / subject_category -> fallback to article_type -> 'RESEARCH ARTICLE'
@@ -2147,11 +2802,12 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
   }
 
   const titleText = (manuscript.title || 'Untitled Manuscript').toUpperCase()
-  const abstractText = (manuscript.abstract || '').trim()
+  const abstractText = effectiveAbstract
   const keywordsArray = Array.isArray(manuscript.keywords)
     ? manuscript.keywords
     : (manuscript.keywords ? String(manuscript.keywords).split(/[,;]/).map((k) => k.trim()) : [])
-  const keywordsLine = keywordsArray.length > 0 ? `Keywords: ${keywordsArray.join('; ')}` : ''
+  const keywordsLine =
+    keywordsArray.length > 0 ? `Keywords: ${keywordsArray.join('; ')}` : authorFrontMatter.keywordsLine || ''
 
   const copyrightText = `© The Author(s), ${year}. Published by ASGARD International Foundation for Research And Innovation. This article is distributed under the terms of the Creative Commons Attribution 4.0 International License (CC BY 4.0).`
 
@@ -2405,9 +3061,14 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
       }
     }
 
-    // Replace Abstract
+    // Replace Abstract (strip pStyle Heading1 & keepLines/keepNext so long abstracts stay on Page 1 beneath ABSTRACT)
     if (text.includes('Smart campuses generate large volumes')) {
       setParagraphJustification(doc, p, 'both')
+      for (const keepTag of ['pStyle', 'keepLines', 'keepNext']) {
+        for (const kEl of Array.from(p.getElementsByTagNameNS(W_NS, keepTag))) {
+          if (kEl.parentNode) kEl.parentNode.removeChild(kEl)
+        }
+      }
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
       if (runs.length > 0) {
         setText(doc, runs[0], abstractText)
@@ -2419,6 +3080,11 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
 
     // Replace Keywords (remove empty keywords line if omitted to eliminate blank gap)
     if (text.includes('Keywords: Artificial Intelligence')) {
+      for (const keepTag of ['keepLines', 'keepNext']) {
+        for (const kEl of Array.from(p.getElementsByTagNameNS(W_NS, keepTag))) {
+          if (kEl.parentNode) kEl.parentNode.removeChild(kEl)
+        }
+      }
       const runs = p.getElementsByTagNameNS(W_NS, 'r')
       if (!keywordsLine && p.getElementsByTagNameNS(W_NS, 'sectPr').length === 0 && p.parentNode) {
         p.parentNode.removeChild(p)
@@ -2473,8 +3139,14 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
   // 6.0 Normalize imported body typography (10pt body, 11pt left-justified inner headings) before table compaction
   normalizeImportedBodyTypography(doc, importedBodyNodes)
 
+  // 6.05 Split combined multi-table captions, pair stacked tables with captions, and separate adjacent tables
+  normalizePairedTablesAndCaptions(doc, body)
+
   // 6.1 Sanitize and fit all tables to prevent overflow outside left/right margins
   sanitizeAndFitTables(doc)
+
+  // 6.15 Span wide multi-shape Word diagrams across full printable width and preserve vertical clearance
+  normalizeDiagramClusters(doc, body)
 
   // 6.2 Prevent orphaned headings and split figure/caption blocks
   applyKeepRulesToBody(doc, body)

@@ -416,4 +416,151 @@ describe('Publication DOCX Layout, Typography, Tables & Metadata Hardening', () 
     const pdfBuf = await convertDocxToPdf(outBuf, { originalExtension: 'docx', timeoutMs: 30000 })
     expect(pdfBuf.subarray(0, 5).toString('utf8')).toBe('%PDF-')
   }, 20000)
+
+  it('extracts fallback abstract and keywords without Heading1 lock-in or duplicating abstract before Preamble', async () => {
+    const fallbackAbstractText =
+      'Deep learning mammography screening improves sensitivity across dense tissue while reducing false-positive biopsy rates significantly.'
+    const authorBuf = await buildAuthorDocx(`
+      <w:p><w:r><w:t>Breast Cancer Classification Study</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Abstract</w:t></w:r></w:p>
+      <w:p><w:r><w:t>${fallbackAbstractText}</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Keywords: Mammography, Deep Learning, CAD</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Preamble</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Early detection remains essential in clinical radiology workflows.</w:t></w:r></w:p>
+    `)
+
+    const outBuf = await renderPublicationDocx({
+      sourceDocxBuffer: authorBuf,
+      context: { manuscript: { id: 'm-abs-1', submission_number: 'IJIDCR-26-00601', title: 'Fallback Abstract Test', abstract: '', keywords: '' } },
+    })
+
+    const zip = await JSZip.loadAsync(outBuf)
+    const docXml = await zip.file('word/document.xml').async('string')
+    const doc = new DOMParser().parseFromString(docXml, 'text/xml')
+    const paragraphs = Array.from(doc.getElementsByTagNameNS(W_NS, 'p'))
+
+    // Abstract text should appear exactly once (in Section 2, not duplicated before Preamble)
+    const abstractMatches = paragraphs.filter((p) => (p.textContent || '').includes('Deep learning mammography screening'))
+    expect(abstractMatches).toHaveLength(1)
+    const absP = abstractMatches[0]
+    expect(absP.getElementsByTagNameNS(W_NS, 'pStyle').length).toBe(0)
+    expect(absP.getElementsByTagNameNS(W_NS, 'keepLines').length).toBe(0)
+    expect(absP.getElementsByTagNameNS(W_NS, 'keepNext').length).toBe(0)
+
+    const kwP = paragraphs.find((p) => (p.textContent || '').includes('Keywords: Mammography'))
+    expect(kwP).toBeDefined()
+    expect(paragraphs.some((p) => (p.textContent || '').trim() === 'Preamble')).toBe(true)
+  })
+
+  it('propagates tblHeader across multi-row vMerge headers, splits paired table captions, and separates adjacent tables', async () => {
+    const authorBuf = await buildAuthorDocx(`
+      <w:p><w:r><w:t>1. Results</w:t></w:r></w:p>
+      <w:p><w:r><w:t>      Table 3 precision      Table 4 recall</w:t></w:r></w:p>
+      <w:tbl>
+        <w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Samples</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Recall</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>Model A</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:tc><w:p><w:r><w:t>500</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0.976</w:t></w:r></w:p></w:tc></w:tr>
+      </w:tbl>
+      <w:tbl>
+        <w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Samples</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Precision</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>Model A</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:tc><w:p><w:r><w:t>500</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0.957</w:t></w:r></w:p></w:tc></w:tr>
+      </w:tbl>
+    `)
+
+    const outBuf = await renderPublicationDocx({
+      sourceDocxBuffer: authorBuf,
+      context: { manuscript: { id: 'm-tbl-1', submission_number: 'IJIDCR-26-00602', title: 'Paired Tables Test' } },
+    })
+
+    const zip = await JSZip.loadAsync(outBuf)
+    const docXml = await zip.file('word/document.xml').async('string')
+    const doc = new DOMParser().parseFromString(docXml, 'text/xml')
+    const body = doc.getElementsByTagNameNS(W_NS, 'body')[0]
+    const children = Array.from(body.childNodes).filter((n) => n.nodeType === 1)
+
+    const cap3Idx = children.findIndex((n) => n.localName === 'p' && /Table 3 precision/i.test(n.textContent || ''))
+    const cap4Idx = children.findIndex((n) => n.localName === 'p' && /Table 4 recall/i.test(n.textContent || ''))
+    expect(cap3Idx).toBeGreaterThan(-1)
+    expect(cap4Idx).toBeGreaterThan(cap3Idx)
+
+    // No two <w:tbl> siblings may be directly adjacent without an intervening <w:p>
+    for (let i = 1; i < children.length; i++) {
+      expect(children[i].localName === 'tbl' && children[i - 1].localName === 'tbl').toBe(false)
+    }
+
+    // Table 3 caption directly precedes Precision table; Table 4 caption directly precedes Recall table
+    expect(children[cap3Idx + 1]?.localName).toBe('tbl')
+    expect(children[cap3Idx + 1]?.textContent || '').toContain('Precision')
+    expect(children[cap4Idx + 1]?.localName).toBe('tbl')
+    expect(children[cap4Idx + 1]?.textContent || '').toContain('Recall')
+
+    // Multi-row vMerge header propagates tblHeader onto both Row 0 and Row 1
+    const firstRows = Array.from(children[cap3Idx + 1].getElementsByTagNameNS(W_NS, 'tr'))
+    expect(firstRows[0].getElementsByTagNameNS(W_NS, 'tblHeader').length).toBeGreaterThan(0)
+    expect(firstRows[1].getElementsByTagNameNS(W_NS, 'tblHeader').length).toBeGreaterThan(0)
+  })
+
+  it('wraps wide multi-shape wp:anchor diagram clusters in a full-width continuous section with behindDoc container ordering', async () => {
+    const zip = new JSZip()
+    zip.file(
+      '[Content_Types].xml',
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+    )
+    const makeAnchorRun = (id, x, y, cx, cy, label) => `
+      <w:r>
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps">
+            <w:drawing>
+              <wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${251658240 + id * 100}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">
+                <wp:simplePos x="0" y="0"/>
+                <wp:positionH relativeFrom="column"><wp:posOffset>${x}</wp:posOffset></wp:positionH>
+                <wp:positionV relativeFrom="paragraph"><wp:posOffset>${y}</wp:posOffset></wp:positionV>
+                <wp:extent cx="${cx}" cy="${cy}"/>
+                <wp:wrapNone/>
+                <wp:docPr id="${id}" name="Shape ${id}"/>
+                <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>${label}</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>
+              </wp:anchor>
+            </w:drawing>
+          </mc:Choice>
+        </mc:AlternateContent>
+      </w:r>
+    `
+    zip.file(
+      'word/document.xml',
+      `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+        <w:body>
+          <w:p><w:r><w:t>1. Methodology</w:t></w:r></w:p>
+          <w:p>${makeAnchorRun(1, 500000, 50000, 1400000, 500000, 'Input')}${makeAnchorRun(2, 0, 0, 6800000, 1600000, '')}</w:p>
+          <w:p>${makeAnchorRun(3, 2500000, 50000, 1400000, 500000, 'Hidden Layer')}</w:p>
+          <w:p><w:r><w:t>Figure 2 schematic diagram</w:t></w:r></w:p>
+        </w:body>
+      </w:document>`
+    )
+
+    const authorBuf = await zip.generateAsync({ type: 'nodebuffer' })
+    const outBuf = await renderPublicationDocx({
+      sourceDocxBuffer: authorBuf,
+      context: { manuscript: { id: 'm-diag-1', submission_number: 'IJIDCR-26-00603', title: 'Diagram Cluster Test' } },
+    })
+
+    const outZip = await JSZip.loadAsync(outBuf)
+    const outDocXml = await outZip.file('word/document.xml').async('string')
+    const outDoc = new DOMParser().parseFromString(outDocXml, 'text/xml')
+    const WP_NS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+
+    // Wide cluster (> 6,100,000 EMU) is scaled down uniformly and wraps inside continuous 1-col section breaks
+    const anchors = Array.from(outDoc.getElementsByTagNameNS(WP_NS, 'anchor'))
+    const containerAnchor = anchors.find((a) => {
+      const wText = Array.from(a.getElementsByTagNameNS(W_NS, 't')).map((t) => t.textContent).join('').trim()
+      const cx = parseInt(a.getElementsByTagNameNS(WP_NS, 'extent')[0]?.getAttribute('cx') || '0', 10)
+      return wText === '' && cx > 5000000
+    })
+    expect(containerAnchor).toBeDefined()
+    expect(parseInt(containerAnchor.getElementsByTagNameNS(WP_NS, 'extent')[0].getAttribute('cx'), 10)).toBeLessThanOrEqual(6100000)
+    expect(containerAnchor.getAttribute('behindDoc')).toBe('1')
+
+    const colsNodes = Array.from(outDoc.getElementsByTagNameNS(W_NS, 'cols'))
+    expect(colsNodes.some((c) => c.getAttributeNS(W_NS, 'num') === '1')).toBe(true)
+  })
 })
