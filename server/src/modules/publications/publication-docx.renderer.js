@@ -887,11 +887,171 @@ function isDiagramAnchorParagraph(pNode) {
 
 /**
  * Scales down oversized inline embedded images so they fit inside a two-column width
- * (~212pt = 2,700,000 EMU). Anchor diagram clusters are scaled holistically by normalizeDiagramClusters.
+/**
+ * Extracts natural pixel dimensions { width, height } from a PNG or JPEG buffer.
  */
-function constrainOversizedDrawings(element) {
+function getRasterImageDimensions(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 24) return null
+  // PNG header signature: 89 50 4E 47 0D 0A 1A 0A
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const width = buf.readUInt32BE(16)
+    const height = buf.readUInt32BE(20)
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  // JPEG SOI marker: FF D8
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset++
+        continue
+      }
+      const marker = buf[offset + 1]
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        const height = buf.readUInt16BE(offset + 5)
+        const width = buf.readUInt16BE(offset + 7)
+        return width > 0 && height > 0 ? { width, height } : null
+      }
+      if (marker === 0xd9 || marker === 0xda) break
+      const segLen = buf.readUInt16BE(offset + 2)
+      if (segLen < 2) break
+      offset += 2 + segLen
+    }
+  }
+  return null
+}
+
+/**
+ * Extracts pixel dimensions mapped by remapped document relationship IDs (newRid -> { width, height }).
+ */
+async function collectAuthorImageDimensionsByNewRelId(authorZip, relIdMap) {
+  const dimMap = new Map()
+  const authorRelsXml = await authorZip.file('word/_rels/document.xml.rels')?.async('string')
+  if (!authorRelsXml || !relIdMap || relIdMap.size === 0) return dimMap
+
+  const relMatches = Array.from(authorRelsXml.matchAll(/<Relationship\b[^>]*>/gi))
+  for (const m of relMatches) {
+    const tag = m[0]
+    const idM = tag.match(/\bId="([^"]+)"/i)
+    const targetM = tag.match(/\bTarget="([^"]+)"/i)
+    if (!idM || !targetM) continue
+    const newId = relIdMap.get(idM[1])
+    if (!newId) continue
+    const zipPath = targetM[1].startsWith('word/') ? targetM[1] : `word/${targetM[1].replace(/^\/+/, '')}`
+    const file = authorZip.file(zipPath)
+    if (!file) continue
+    const buf = await file.async('nodebuffer')
+    const dims = getRasterImageDimensions(buf)
+    if (dims) dimMap.set(newId, dims)
+  }
+  return dimMap
+}
+
+/**
+ * Computes author section layout geometry (margins, column width, column step in EMU)
+ * per child index in author body BEFORE sectPr tags are stripped during sanitization.
+ */
+function computeAuthorSectionMetrics(authorDoc, children) {
+  const EMU_PER_DXA = 635
+  const parseSect = (sectPr) => {
+    const pgSz = sectPr?.getElementsByTagNameNS(W_NS, 'pgSz')[0]
+    const pgMar = sectPr?.getElementsByTagNameNS(W_NS, 'pgMar')[0]
+    const cols = sectPr?.getElementsByTagNameNS(W_NS, 'cols')[0]
+    const pgW = parseInt(pgSz?.getAttributeNS(W_NS, 'w') || pgSz?.getAttribute('w:w') || '11909', 10) * EMU_PER_DXA
+    const marL = parseInt(pgMar?.getAttributeNS(W_NS, 'left') || pgMar?.getAttribute('w:left') || '1440', 10) * EMU_PER_DXA
+    const marR = parseInt(pgMar?.getAttributeNS(W_NS, 'right') || pgMar?.getAttribute('w:right') || '1440', 10) * EMU_PER_DXA
+    const marginW = Math.max(1, pgW - marL - marR)
+    const colsNum = Math.max(1, parseInt(cols?.getAttributeNS(W_NS, 'num') || cols?.getAttribute('w:num') || '1', 10))
+    const colSpace = parseInt(cols?.getAttributeNS(W_NS, 'space') || cols?.getAttribute('w:space') || '720', 10) * EMU_PER_DXA
+    const colW = colsNum > 1 ? Math.round((marginW - colSpace * (colsNum - 1)) / colsNum) : marginW
+    return { pgW, marL, marR, marginW, colsNum, colSpace, colW, colStep: colW + colSpace }
+  }
+
+  const authorBody = authorDoc.getElementsByTagNameNS(W_NS, 'body')[0]
+  const bodyDirectSectPr = Array.from(authorBody?.childNodes || []).find((n) => n.nodeType === 1 && n.localName === 'sectPr')
+  const metrics = new Array(children.length)
+  let pendingStart = 0
+  for (let i = 0; i < children.length; i++) {
+    const pSect = children[i].localName === 'p' ? children[i].getElementsByTagNameNS(W_NS, 'sectPr')[0] : null
+    if (pSect) {
+      const m = parseSect(pSect)
+      for (let j = pendingStart; j <= i; j++) metrics[j] = m
+      pendingStart = i + 1
+    }
+  }
+  const tailMetrics = parseSect(bodyDirectSectPr)
+  for (let j = pendingStart; j < children.length; j++) metrics[j] = tailMetrics
+  return metrics
+}
+
+/**
+ * Resolves Word <wp:align> and page/margin-relative horizontal anchor positions into
+ * explicit column-relative <wp:posOffset> EMU coordinates so mixed left/right/margin shapes
+ * stay locked together after migrating from author columns into journal layout.
+ */
+function normalizeAuthorAnchorHorizontalPositions(doc, element, sec) {
+  if (!element || !sec) return
+  const anchors = Array.from(element.getElementsByTagNameNS(WP_NS, 'anchor'))
+  if (anchors.length === 0) return
+
+  for (const anchor of anchors) {
+    const posH = anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0]
+    if (!posH) continue
+    const relH = posH.getAttribute('relativeFrom') || 'column'
+    const ext = anchor.getElementsByTagNameNS(WP_NS, 'extent')[0]
+    const cx = parseInt(ext?.getAttribute('cx') || '0', 10)
+    const alignEl = posH.getElementsByTagNameNS(WP_NS, 'align')[0]
+    const offHEl = posH.getElementsByTagNameNS(WP_NS, 'posOffset')[0]
+    const alignVal = (alignEl?.textContent || '').trim().toLowerCase()
+    const rawOff = offHEl ? parseInt(offHEl.textContent || '0', 10) : 0
+
+    let colOffset = rawOff
+    if (relH === 'column') {
+      if (alignEl) {
+        if (alignVal === 'center') colOffset = Math.round((sec.colW - cx) / 2)
+        else if (alignVal === 'right') colOffset = Math.max(0, sec.colW - cx)
+        else colOffset = 0
+      }
+    } else if (relH === 'margin' || relH === 'page') {
+      let xMargin = rawOff
+      if (alignEl) {
+        const refW = relH === 'page' ? sec.pgW : sec.marginW
+        const alignMargin = alignVal === 'center' ? Math.round((refW - cx) / 2) : alignVal === 'right' ? Math.max(0, refW - cx) : 0
+        xMargin = relH === 'page' ? alignMargin - sec.marL : alignMargin
+      } else if (relH === 'page') {
+        xMargin = rawOff - sec.marL
+      }
+      if (sec.colsNum >= 2 && xMargin >= sec.colStep * 0.85) {
+        const colIdx = Math.min(sec.colsNum - 1, Math.floor((xMargin + sec.colSpace * 0.5) / sec.colStep))
+        colOffset = Math.round(xMargin - colIdx * sec.colStep)
+      } else {
+        colOffset = Math.round(xMargin)
+      }
+    } else {
+      continue
+    }
+
+    posH.setAttribute('relativeFrom', 'column')
+    if (alignEl && alignEl.parentNode === posH) posH.removeChild(alignEl)
+    if (offHEl) {
+      offHEl.textContent = String(colOffset)
+    } else {
+      const prefix = posH.prefix || 'wp'
+      const newOff = doc.createElementNS(WP_NS, `${prefix}:posOffset`)
+      newOff.textContent = String(colOffset)
+      posH.appendChild(newOff)
+    }
+  }
+}
+
+/**
+ * Prevents oversized inline images/diagrams from overflowing single-column bounds (~212pt = 2,700,000 EMU),
+ * while restoring natural aspect ratio for severely squished wide landscape diagrams so they span cleanly across 1 column.
+ */
+function constrainOversizedDrawings(element, imageDimByRelId = null) {
   const MAX_COL_CX = 2700000 // ~212.6pt in EMUs (fits 2-col width cleanly)
   const MAX_COL_CY = 4800000 // ~378pt in EMUs (max figure height)
+  const MAX_FULL_CX = 6100000 // ~480pt full printable width
 
   const drawings = Array.from(element.getElementsByTagNameNS(W_NS, 'drawing'))
   for (const drawing of drawings) {
@@ -903,10 +1063,31 @@ function constrainOversizedDrawings(element) {
       const cy = parseInt(extent.getAttribute('cy') || '0', 10)
       if (cx <= 0 || cy <= 0) continue
 
-      const scale = Math.min(1, MAX_COL_CX / cx, MAX_COL_CY / cy)
-      if (scale < 1) {
-        const newCx = Math.round(cx * scale)
-        const newCy = Math.round(cy * scale)
+      let newCx = cx
+      let newCy = cy
+
+      // Check if an author squeezed a wide landscape diagram horizontally into a narrow 1-column box
+      const blip = drawing.getElementsByTagNameNS(A_NS, 'blip')[0]
+      const rId = blip?.getAttributeNS(R_NS, 'embed') || blip?.getAttribute('r:embed') || ''
+      const dims = rId && imageDimByRelId ? imageDimByRelId.get(rId) : null
+      if (dims && dims.width >= 400 && dims.height >= 120 && cx >= 1800000 && cy >= 600000) {
+        const natAspect = dims.width / dims.height
+        const renAspect = cx / cy
+        if (natAspect >= 2.2 && natAspect / renAspect >= 1.65) {
+          newCx = MAX_FULL_CX
+          newCy = Math.min(MAX_COL_CY, Math.round(newCx / natAspect))
+        }
+      }
+
+      if (newCx === cx && newCy === cy) {
+        const scale = Math.min(1, MAX_COL_CX / cx, MAX_COL_CY / cy)
+        if (scale < 1) {
+          newCx = Math.round(cx * scale)
+          newCy = Math.round(cy * scale)
+        }
+      }
+
+      if (newCx !== cx || newCy !== cy) {
         extent.setAttribute('cx', String(newCx))
         extent.setAttribute('cy', String(newCy))
         const innerExts = Array.from(drawing.getElementsByTagNameNS(A_NS, 'ext'))
@@ -926,7 +1107,7 @@ function constrainOversizedDrawings(element) {
  * embedded section breaks, author keep-chains, oversized images, and pageBreakBefore flags
  * that leave empty columns or blank page bottoms.
  */
-export function sanitizeAuthorBodyElement(doc, element) {
+export function sanitizeAuthorBodyElement(doc, element, context = {}) {
   if (!element) return
 
   // 1. Strip embedded sectPr inside pPr
@@ -958,7 +1139,7 @@ export function sanitizeAuthorBodyElement(doc, element) {
   }
 
   // 4. Constrain oversized drawings so figures don't force blank column/page breaks
-  constrainOversizedDrawings(element)
+  constrainOversizedDrawings(element, context?.imageDimByRelId || null)
 
   // 5. Sanitize negative paragraph indents across all paragraphs inside element
   const pPrList = Array.from(element.getElementsByTagNameNS(W_NS, 'pPr'))
@@ -1056,8 +1237,11 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
   const abstractText = context.manuscript?.abstract || ''
 
   const children = Array.from(authorBody.childNodes).filter((n) => n.nodeType === 1) // Element nodes
+  const sectionMetricsByIdx = computeAuthorSectionMetrics(authorDoc, children)
+  const imageDimByRelId = await collectAuthorImageDimensionsByNewRelId(authorZip, relIdMap)
   const bodyElements = []
   let reachedMainContent = false
+  let inActiveAnchorCluster = false
 
   for (let idx = 0; idx < children.length; idx++) {
     const child = children[idx]
@@ -1102,26 +1286,40 @@ async function extractAuthorBodyElements(authorZip, relIdMap, parser, context = 
       }
     }
 
-    // Sanitize element to eliminate stray column/page breaks and embedded sectPr
-    sanitizeAuthorBodyElement(authorDoc, child)
+    // Update image, chart, and VML embed/id references with new rel IDs BEFORE aspect restoration checks remapped IDs
+    remapAuthorRelationships(child, relIdMap)
 
-    // Preserve empty spacer paragraphs ONLY when positioned directly between consecutive anchor-diagram paragraphs
-    // so multi-paragraph floating diagram coordinates retain their exact vertical offsets
-    if (isElementEmpty(child)) {
-      const prevEl = bodyElements[bodyElements.length - 1]
-      const nextRawEl = children[idx + 1]
-      const insideAnchorDiagram =
-        prevEl &&
-        nextRawEl &&
-        isDiagramAnchorParagraph(prevEl) &&
-        nextRawEl.getElementsByTagNameNS(WP_NS, 'anchor').length > 0
-      if (!insideAnchorDiagram) {
+    // Normalize horizontal anchor positions relative to author's section/columns before sectPr is stripped
+    normalizeAuthorAnchorHorizontalPositions(authorDoc, child, sectionMetricsByIdx[idx])
+
+    // Sanitize element to eliminate stray column/page breaks and embedded sectPr
+    sanitizeAuthorBodyElement(authorDoc, child, { imageDimByRelId })
+
+    const hasAnchors = isDiagramAnchorParagraph(child)
+    if (hasAnchors) {
+      inActiveAnchorCluster = true
+    } else if (isElementEmpty(child)) {
+      // Preserve ALL consecutive empty spacer paragraphs bridging two anchor-diagram paragraphs
+      let hasUpcomingAnchor = false
+      if (inActiveAnchorCluster) {
+        for (let look = idx + 1; look < children.length && look <= idx + 8; look++) {
+          const cand = children[look]
+          const cTag = cand.localName || cand.nodeName.split(':').pop()
+          if (cTag === 'sectPr') break
+          if (cand.getElementsByTagNameNS(WP_NS, 'anchor').length > 0) {
+            hasUpcomingAnchor = true
+            break
+          }
+          if (!isElementEmpty(cand)) break
+        }
+      }
+      if (!hasUpcomingAnchor) {
+        inActiveAnchorCluster = false
         continue
       }
+    } else {
+      inActiveAnchorCluster = false
     }
-
-    // Update image, chart, and VML embed/id references with new rel IDs
-    remapAuthorRelationships(child, relIdMap)
 
     bodyElements.push(child)
   }
@@ -2280,12 +2478,43 @@ function normalizeDiagramClusters(doc, body) {
     }
   }
 
-  const MAX_COL_WIDTH_EMU = 2850000 // ~224pt single-column threshold
+  const MAX_COL_WIDTH_EMU = 2850000 // ~224pt single-column fitted width
+  const WIDE_DIAGRAM_THRESHOLD_EMU = 3450000 // ~271pt threshold before breaking out to full 1-column section
   const MAX_FULL_WIDTH_EMU = 6100000 // ~480pt full two-column printable width
+
+  const wrapNodesInOneColumnSection = (firstNode, endBlockNode) => {
+    const openBreak = createContinuousSectionBreakParagraph(doc, finalSectPr, 2)
+    const closeBreak = createContinuousSectionBreakParagraph(doc, finalSectPr, 1)
+    body.insertBefore(openBreak, firstNode)
+    if (endBlockNode.nextSibling) {
+      body.insertBefore(closeBreak, endBlockNode.nextSibling)
+    } else {
+      body.appendChild(closeBreak)
+    }
+  }
 
   let i = bodyStartIdx
   while (i < children.length) {
-    if (!isDiagramAnchorParagraph(children[i])) {
+    // Also lift wide full-width inline drawings (> 3,450,000 EMU, e.g. un-squished wide screenshots) into 1-col band
+    const el = children[i]
+    if (!isDiagramAnchorParagraph(el)) {
+      if (el.localName === 'p') {
+        const inlineBox = el.getElementsByTagNameNS(WP_NS, 'inline')[0]
+        const inlineExt = inlineBox?.getElementsByTagNameNS(WP_NS, 'extent')[0]
+        const inlineCx = parseInt(inlineExt?.getAttribute('cx') || '0', 10)
+        if (inlineCx > WIDE_DIAGRAM_THRESHOLD_EMU) {
+          setParagraphJustification(doc, el, 'center')
+          const nextAfter = children[i + 1]
+          const hasCap = nextAfter && nextAfter.localName === 'p' && isCaptionParagraph(nextAfter)
+          if (hasCap) {
+            ensureParagraphKeep(doc, el, { keepNext: true, keepLines: true })
+            setParagraphJustification(doc, nextAfter, 'center')
+          }
+          wrapNodesInOneColumnSection(el, hasCap ? nextAfter : el)
+          i = (hasCap ? i + 1 : i) + 1
+          continue
+        }
+      }
       i++
       continue
     }
@@ -2347,7 +2576,7 @@ function normalizeDiagramClusters(doc, body) {
 
     const effectiveMinX = isFinite(minX) ? Math.min(minX, 0) : 0
     const spanWidth = Math.max(0, maxX - effectiveMinX)
-    const isWide = spanWidth > MAX_COL_WIDTH_EMU
+    const isWide = spanWidth > WIDE_DIAGRAM_THRESHOLD_EMU
     const targetWidth = isWide ? MAX_FULL_WIDTH_EMU : MAX_COL_WIDTH_EMU
     const shiftX = effectiveMinX < 0 ? -effectiveMinX : 0
     const scale = spanWidth > targetWidth ? targetWidth / spanWidth : 1
@@ -2392,16 +2621,7 @@ function normalizeDiagramClusters(doc, body) {
     }
 
     if (isWide) {
-      const firstNode = clusterParas[0]
-      const endBlockNode = hasCaption ? nextAfterCluster : clusterParas[clusterParas.length - 1]
-      const openBreak = createContinuousSectionBreakParagraph(doc, finalSectPr, 2)
-      const closeBreak = createContinuousSectionBreakParagraph(doc, finalSectPr, 1)
-      body.insertBefore(openBreak, firstNode)
-      if (endBlockNode.nextSibling) {
-        body.insertBefore(closeBreak, endBlockNode.nextSibling)
-      } else {
-        body.appendChild(closeBreak)
-      }
+      wrapNodesInOneColumnSection(clusterParas[0], hasCaption ? nextAfterCluster : clusterParas[clusterParas.length - 1])
     }
 
     i = (hasCaption ? endIdx + 1 : endIdx) + 1
@@ -2443,11 +2663,44 @@ function normalizePairedTablesAndCaptions(doc, body) {
       .join(' ')
   }
 
+  // Helper to serialize paragraph text while mapping <w:tab/> elements explicitly
+  const readParagraphTextWithTabs = (p) => {
+    const parts = []
+    const walk = (node) => {
+      for (const ch of Array.from(node.childNodes || [])) {
+        if (ch.nodeType !== 1) continue
+        if (ch.namespaceURI === W_NS && ch.localName === 'tab') {
+          parts.push('\t')
+        } else if (ch.namespaceURI === W_NS && ch.localName === 't') {
+          parts.push(ch.textContent || '')
+        } else {
+          walk(ch)
+        }
+      }
+    }
+    walk(p)
+    return parts.join('')
+  }
+  const stripTabsFromCaption = (p) => {
+    for (const tabEl of Array.from(p.getElementsByTagNameNS(W_NS, 'tab'))) {
+      if (tabEl.parentNode) tabEl.parentNode.removeChild(tabEl)
+    }
+    const pPr = p.getElementsByTagNameNS(W_NS, 'pPr')[0]
+    if (pPr) {
+      for (const tabsEl of Array.from(pPr.getElementsByTagNameNS(W_NS, 'tabs'))) {
+        pPr.removeChild(tabsEl)
+      }
+      for (const indEl of Array.from(pPr.getElementsByTagNameNS(W_NS, 'ind'))) {
+        pPr.removeChild(indEl)
+      }
+    }
+  }
+
   // Pass 1: Split single paragraphs holding multiple whitespace/tab-separated "Table N ..." captions
   const initialParas = Array.from(body.childNodes).filter((n) => n.nodeType === 1 && n.localName === 'p')
   for (const p of initialParas) {
     if (hasVisualFigure(p) || p.getElementsByTagNameNS(W_NS, 'sectPr').length > 0) continue
-    const rawText = p.textContent || ''
+    const rawText = readParagraphTextWithTabs(p)
     const trimmed = rawText.replace(/\s+/g, ' ').trim()
     if (!isTableCaptionText(trimmed)) continue
 
@@ -2459,16 +2712,23 @@ function normalizePairedTablesAndCaptions(doc, body) {
 
     const runs = Array.from(p.getElementsByTagNameNS(W_NS, 'r'))
     if (segments.length <= 1) {
-      // Strip wide left padding spaces used for side-by-side table alignment
-      if (/^\s{3,}Table\s+\d+/i.test(rawText) && runs.length > 0) {
+      // Strip wide left padding spaces/tabs used for side-by-side table alignment
+      if ((/^[\s\t]+Table\s+\d+/i.test(rawText) || p.getElementsByTagNameNS(W_NS, 'tab').length > 0) && runs.length > 0) {
+        stripTabsFromCaption(p)
+        setParagraphJustification(doc, p, 'left')
+        setParagraphSuppressAutoHyphens(doc, p)
         setText(doc, runs[0], trimmed)
         for (let r = 1; r < runs.length; r++) setText(doc, runs[r], '')
       }
       continue
     }
 
+    stripTabsFromCaption(p)
     for (let sIdx = 0; sIdx < segments.length; sIdx++) {
       const targetP = sIdx === segments.length - 1 ? p : p.cloneNode(true)
+      stripTabsFromCaption(targetP)
+      setParagraphJustification(doc, targetP, 'left')
+      setParagraphSuppressAutoHyphens(doc, targetP)
       const tRuns = Array.from(targetP.getElementsByTagNameNS(W_NS, 'r'))
       if (tRuns.length > 0) {
         setText(doc, tRuns[0], segments[sIdx])
