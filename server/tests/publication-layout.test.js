@@ -563,4 +563,79 @@ describe('Publication DOCX Layout, Typography, Tables & Metadata Hardening', () 
     const colsNodes = Array.from(outDoc.getElementsByTagNameNS(W_NS, 'cols'))
     expect(colsNodes.some((c) => c.getAttributeNS(W_NS, 'num') === '1')).toBe(true)
   })
+
+  it('resolves mixed column/margin/align anchor positions, strips leading tabs on table captions, and restores squished wide inline PNG diagrams', async () => {
+    // 1x1 valid headerless mock would not parse -> create minimal valid 875x261 PNG header (signature + IHDR chunk)
+    const pngBuf = Buffer.alloc(33)
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngBuf, 0)
+    pngBuf.writeUInt32BE(13, 8)
+    pngBuf.write('IHDR', 12)
+    pngBuf.writeUInt32BE(875, 16)
+    pngBuf.writeUInt32BE(261, 20)
+
+    const zip = new JSZip()
+    zip.file(
+      '[Content_Types].xml',
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+    )
+    zip.file(
+      'word/_rels/document.xml.rels',
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>'
+    )
+    zip.file('word/media/image1.png', pngBuf)
+    zip.file(
+      'word/document.xml',
+      `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+        <w:body>
+          <w:p><w:r><w:t>1. Methodology</w:t></w:r></w:p>
+          <w:p>
+            <w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:align>left</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="2800000" cy="1800000"/><wp:wrapNone/><wp:docPr id="1" name="Frame"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2800000" cy="1800000"/></a:xfrm></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>
+          </w:p>
+          <w:p/>
+          <w:p/>
+          <w:p>
+            <w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="251659264" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>50000</wp:posOffset></wp:positionV><wp:extent cx="1577340" cy="300000"/><wp:wrapNone/><wp:docPr id="2" name="RightBox"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1577340" cy="300000"/></a:xfrm></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Geometric Feature extraction</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>
+          </w:p>
+          <w:p><w:r><w:drawing><wp:inline><wp:extent cx="2780987" cy="1860550"/><wp:docPr id="3" name="Squished"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId10"/></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2780987" cy="1860550"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+          <w:p><w:r><w:t>Figure 2 schematic diagram</w:t></w:r></w:p>
+          <w:p><w:r><w:tab/></w:r><w:r><w:tab/></w:r><w:r><w:t>Table 2 Breast cancer accuracy</w:t></w:r></w:p>
+          <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+          <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>
+        </w:body>
+      </w:document>`
+    )
+
+    const authorBuf = await zip.generateAsync({ type: 'nodebuffer' })
+    const outBuf = await renderPublicationDocx({
+      sourceDocxBuffer: authorBuf,
+      context: { manuscript: { id: 'm-theni-fix', submission_number: 'IJIDCR-26-00604', title: 'Author Column Alignment & Inline Aspect Test' } },
+    })
+
+    const outZip = await JSZip.loadAsync(outBuf)
+    const outDocXml = await outZip.file('word/document.xml').async('string')
+    const outDoc = new DOMParser().parseFromString(outDocXml, 'text/xml')
+    const WP_NS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+
+    // Both anchors must now use relativeFrom="column" with explicit posOffset (no <wp:align>)
+    const anchors = Array.from(outDoc.getElementsByTagNameNS(WP_NS, 'anchor'))
+    const rightAnchor = anchors.find((a) => (a.textContent || '').includes('Geometric Feature extraction'))
+    expect(rightAnchor).toBeDefined()
+    const posH = rightAnchor.getElementsByTagNameNS(WP_NS, 'positionH')[0]
+    expect(posH.getAttribute('relativeFrom')).toBe('column')
+    expect(posH.getElementsByTagNameNS(WP_NS, 'align').length).toBe(0)
+    expect(parseInt(posH.getElementsByTagNameNS(WP_NS, 'posOffset')[0]?.textContent || '-1', 10)).toBeGreaterThanOrEqual(0)
+
+    // Squished inline 875x261 raster diagram is expanded cleanly to 6,100,000 EMU width preserving ~3.35:1 aspect
+    const inlines = Array.from(outDoc.getElementsByTagNameNS(WP_NS, 'inline'))
+    const squished = inlines.find((inl) => inl.getElementsByTagNameNS(WP_NS, 'docPr')[0]?.getAttribute('name') === 'Squished')
+    expect(squished).toBeDefined()
+    const ext = squished.getElementsByTagNameNS(WP_NS, 'extent')[0]
+    expect(parseInt(ext.getAttribute('cx'), 10)).toBe(6100000)
+    expect(parseInt(ext.getAttribute('cy'), 10)).toBe(Math.round(6100000 / (875 / 261)))
+
+    // Leading tabs removed cleanly from single-table caption
+    const capP = Array.from(outDoc.getElementsByTagNameNS(W_NS, 'p')).find((p) => (p.textContent || '').includes('Table 2 Breast cancer accuracy'))
+    expect(capP).toBeDefined()
+    expect(capP.getElementsByTagNameNS(W_NS, 'tab').length).toBe(0)
+  })
 })
