@@ -31,6 +31,7 @@ async function uploadAll() {
         folder: 'journal/author-templates',
         public_id: t.publicId,
         overwrite: true,
+        invalidate: true,
       })
       results[t.key] = res.secure_url
       console.log(`Uploaded ${t.key} -> ${res.secure_url}`)

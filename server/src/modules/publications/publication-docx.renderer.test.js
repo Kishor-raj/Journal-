@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest'
 import { promises as fs } from 'fs'
 import path from 'path'
+import { execFileSync } from 'child_process'
 import JSZip from 'jszip'
+import { DOMParser } from '@xmldom/xmldom'
 import { PDFDocument, PDFName } from 'pdf-lib'
 import {
   formatPublicationDate,
@@ -13,8 +15,9 @@ import {
   sanitizeAndFitTables,
   renderPublicationDocx,
 } from './publication-docx.renderer.js'
-import { convertDocxToPdf } from './document-converter.js'
+import { convertDocxToPdf, isConverterAvailable } from './document-converter.js'
 import { stampCrossrefLinkAnnotation } from './published-manuscript.service.js'
+import { stampPublishedManuscriptHeadersAndOrcid } from './published-manuscript.renderer.js'
 
 describe('Publication DOCX Renderer (Master Template Engine)', () => {
   describe('Helper Formatting Functions', () => {
@@ -204,13 +207,14 @@ describe('Publication DOCX Renderer (Master Template Engine)', () => {
       const fontTableXml = await zip.file('word/fontTable.xml').async('string')
       expect(fontTableXml).toContain('EB Garamond')
 
-      // 2. footer1.xml contains EB Garamond, Navy blue ASGARD, right tab, and dynamic PAGE field
+      // 2. footer1.xml contains EB Garamond, Navy blue ASGARD, and NO default/centred PAGE field
       const footerXml = await zip.file('word/footer1.xml').async('string')
       expect(footerXml).toContain('ASGARD')
       expect(footerXml).toContain('EB Garamond')
       expect(footerXml).toContain('0B1B3A')
-      expect(footerXml).toContain('PAGE')
-      expect(footerXml).toContain('10037')
+      expect(footerXml).not.toContain('w:instr="PAGE"')
+      expect(footerXml).not.toContain('<w:pgNum')
+      expect(footerXml).not.toContain('<w:tab/>')
 
       // 3. document.xml contains EB Garamond and Navy blue (0B1B3A) with no red (C00000)
       const docXml = await zip.file('word/document.xml').async('string')
@@ -684,10 +688,216 @@ describe('Publication DOCX Renderer (Master Template Engine)', () => {
       // Column break exists before ABSTRACT to prevent Section 2 sidebar collapse
       expect(docXml).toMatch(/<[^>]*:br[^>]*:type="column"[^>]*>.*?:t>ABSTRACT/)
 
-      // Footer has page number field code
+      // Footer retains ASGARD without default PAGE field or tab stops
       const footerXml = await outZip.file('word/footer1.xml').async('string')
-      expect(footerXml).toContain('w:fldSimple w:instr="PAGE"')
-      expect(footerXml).toContain('10037')
+      expect(footerXml).toContain('ASGARD')
+      expect(footerXml).not.toContain('w:instr="PAGE"')
+      expect(footerXml).not.toContain('<w:tab/>')
     }, 15000)
+
+    it('keeps Article ID and Vol/Issue left-aligned in header without Volume Pagination across unassigned, short/long IDs, and assigned ranges 1–5, 125–132, 1000–1015', async () => {
+      const refPath = path.resolve(process.cwd(), '../docs/reference/IJIDCR -Paper Published design.docx')
+      const refDocx = await fs.readFile(refPath)
+
+      const baseContext = (overrides = {}) => ({
+        manuscript: {
+          id: '11111111-1111-1111-1111-111111111111',
+          submission_number: overrides.submission_number || 'IJIDCR-26-00001',
+          title: 'Metadata Row Positioning Verification',
+          abstract: 'Testing compact left-aligned metadata row.',
+          keywords: ['Academic'],
+          article_type: 'Research Article',
+        },
+        publication: {
+          volume: overrides.volume ?? 1,
+          issue: overrides.issue ?? 1,
+          publication_year: 2026,
+          doi: '10.68968/IJIDCR_26001',
+          ...(overrides.start ? { volume_start_page: overrides.start, volume_end_page: overrides.end } : {}),
+        },
+        authors: [{ first_name: 'A.', last_name: 'Kumar', email: 'a@uni.edu', is_corresponding: true }],
+        dates: { received: '2026-01-10', accepted: '2026-02-15', published: '2026-03-01' },
+        journal: { short_name: 'IJIDCR' },
+      })
+
+      // 1. Unassigned case leaves row without Volume Pagination
+      const unassignedDocx = await renderPublicationDocx({ sourceDocxBuffer: refDocx, context: baseContext() })
+      const unassignedZip = await JSZip.loadAsync(unassignedDocx)
+      const unassignedXml = await unassignedZip.file('word/document.xml').async('string')
+      expect(unassignedXml).toContain('Article ID: IJIDCR-26-00001')
+      expect(unassignedXml).not.toContain('Volume Pagination')
+
+      if (!isConverterAvailable()) {
+        return
+      }
+
+      const unassignedPdf = await convertDocxToPdf(unassignedDocx, { originalExtension: 'docx' })
+      const unassignedP1Text = execFileSync('pdftotext', ['-f', '1', '-l', '1', '-', '-'], {
+        input: unassignedPdf,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+      expect(unassignedP1Text).toContain('Article ID: IJIDCR-26-00001')
+      expect(unassignedP1Text).toContain('Vol. 1, Issue 1 (2026)')
+      expect(unassignedP1Text).not.toContain('Volume Pagination')
+
+      // 2. Assigned variants: short/long IDs, different volumes/issues, and ranges 1–5, 125–132, 1000–1015
+      const variants = [
+        { submission_number: 'IJIDCR-26-01', volume: 1, issue: 1, start: 1, end: 5 },
+        { submission_number: 'IJIDCR-26-00001', volume: 3, issue: 2, start: 125, end: 132 },
+        { submission_number: 'IJIDCR-2026-0001234', volume: 12, issue: 10, start: 1000, end: 1015 },
+      ]
+
+      for (const v of variants) {
+        const ctx = baseContext(v)
+        const docx = await renderPublicationDocx({ sourceDocxBuffer: refDocx, context: ctx })
+        let pdfBuf = await convertDocxToPdf(docx, { originalExtension: 'docx' })
+        pdfBuf = await stampPublishedManuscriptHeadersAndOrcid({
+          pdfBuffer: pdfBuf,
+          authors: ctx.authors,
+          journal: ctx.journal,
+          manuscript: ctx.manuscript,
+          publication: ctx.publication,
+        })
+        pdfBuf = await stampCrossrefLinkAnnotation(pdfBuf, 'https://doi.org/10.68968/IJIDCR_26001')
+
+        const bboxXml = execFileSync('pdftotext', ['-bbox', '-l', '1', '-', '-'], {
+          input: pdfBuf,
+          encoding: 'utf-8',
+          stdio: ['pipe', 'pipe', 'ignore'],
+        })
+        const dom = new DOMParser().parseFromString(bboxXml, 'text/xml')
+        const words = Array.from(dom.getElementsByTagName('word')).map((w) => ({
+          text: w.textContent || '',
+          xMin: parseFloat(w.getAttribute('xMin')),
+          xMax: parseFloat(w.getAttribute('xMax')),
+          yMin: parseFloat(w.getAttribute('yMin')),
+        }))
+
+        const articleWord = words.find((w) => w.text === 'Article')
+        const idWord = words.find((w) => w.text === v.submission_number)
+        const volWord = words.find((w) => w.text === 'Vol.')
+        const yearWord = words.find((w) => w.text === '(2026)')
+
+        expect(articleWord).toBeDefined()
+        expect(idWord).toBeDefined()
+        expect(volWord).toBeDefined()
+        expect(yearWord).toBeDefined()
+
+        expect(Math.abs(volWord.yMin - articleWord.yMin)).toBeLessThan(2)
+        expect(Math.abs(yearWord.yMin - articleWord.yMin)).toBeLessThan(2)
+        expect(volWord.xMin).toBeGreaterThan(idWord.xMax)
+        expect(yearWord.xMax).toBeLessThan(470)
+
+        const p1Text = execFileSync('pdftotext', ['-f', '1', '-l', '1', '-', '-'], {
+          input: pdfBuf,
+          encoding: 'utf-8',
+          stdio: ['pipe', 'pipe', 'ignore'],
+        })
+        expect(p1Text).toContain(`Article ID: ${v.submission_number}`)
+        expect(p1Text).toContain(`Vol. ${v.volume}, Issue ${v.issue} (2026)`)
+        expect(p1Text).not.toContain('Volume Pagination')
+        expect(p1Text).toContain(`Page ${v.start} of ${v.end}`)
+
+        const p2Text = execFileSync('pdftotext', ['-f', '2', '-l', '2', '-', '-'], {
+          input: pdfBuf,
+          encoding: 'utf-8',
+          stdio: ['pipe', 'pipe', 'ignore'],
+        })
+        expect(p2Text).not.toContain('Volume Pagination')
+        expect(p2Text).toContain(`Page ${v.start + 1} of ${v.end}`)
+      }
+    }, 60000)
+
+    it('removes bottom-centre page number completely and renders bottom-right Page X of Y only when volume pagination is assigned', async () => {
+      const refPath = path.resolve(process.cwd(), '../docs/reference/IJIDCR -Paper Published design.docx')
+      const refDocx = await fs.readFile(refPath)
+
+      const makeCtx = (publicationOverrides = {}) => ({
+        manuscript: {
+          id: '22222222-2222-2222-2222-222222222222',
+          submission_number: 'IJIDCR-26-00999',
+          title: 'Conditional Volume Pagination Footer Verification',
+          abstract: 'Verifies conditional bottom-right footer without centered pagination.',
+          article_type: 'Research Article',
+        },
+        publication: {
+          volume: 4,
+          issue: 1,
+          publication_year: 2026,
+          doi: '10.68968/IJIDCR_26999',
+          ...publicationOverrides,
+        },
+        authors: [{ first_name: 'Alice', last_name: 'Tester', email: 'a@uni.edu', is_corresponding: true }],
+      })
+
+      const getFooterWords = (pdfBuf) => {
+        const bboxXml = execFileSync('pdftotext', ['-bbox', '-', '-'], {
+          input: pdfBuf,
+          encoding: 'utf-8',
+          stdio: ['pipe', 'pipe', 'ignore'],
+        })
+        const dom = new DOMParser().parseFromString(bboxXml, 'text/xml')
+        return Array.from(dom.getElementsByTagName('page')).map((pageEl) => {
+          const pw = parseFloat(pageEl.getAttribute('width')) || 595.28
+          const ph = parseFloat(pageEl.getAttribute('height')) || 841.89
+          return {
+            pw,
+            words: Array.from(pageEl.getElementsByTagName('word'))
+              .map((w) => ({
+                text: (w.textContent || '').trim(),
+                xMin: parseFloat(w.getAttribute('xMin')),
+                xMax: parseFloat(w.getAttribute('xMax')),
+                yMin: parseFloat(w.getAttribute('yMin')),
+              }))
+              .filter((w) => w.text && w.yMin > ph - 45),
+          }
+        })
+      }
+
+      // 1. Before volume publication: bottom-centre empty AND bottom-right empty
+      const unassignedDocx = await renderPublicationDocx({ sourceDocxBuffer: refDocx, context: makeCtx() })
+      let unassignedPdf = await convertDocxToPdf(unassignedDocx, { originalExtension: 'docx' })
+      unassignedPdf = await stampPublishedManuscriptHeadersAndOrcid({
+        pdfBuffer: unassignedPdf,
+        ...makeCtx(),
+        journal: { short_name: 'IJIDCR' },
+      })
+      const unassignedPages = getFooterWords(unassignedPdf)
+      expect(unassignedPages.length).toBeGreaterThanOrEqual(2)
+      for (const p of unassignedPages) {
+        expect(p.words.some((w) => w.text === 'ASGARD')).toBe(true)
+        const centeredOrRightNumbers = p.words.filter((w) => w.xMin > p.pw * 0.35 && /^(page|\d+|of)$/i.test(w.text))
+        expect(centeredOrRightNumbers).toEqual([])
+      }
+
+      // 2. After volume publication (e.g. 4–6): bottom-centre empty AND bottom-right displays Page X of Y
+      const totalPages = unassignedPages.length
+      const startPage = 4
+      const endPage = startPage + totalPages - 1
+      const assignedDocx = await renderPublicationDocx({
+        sourceDocxBuffer: refDocx,
+        context: makeCtx({ volume_start_page: startPage, volume_end_page: endPage }),
+      })
+      let assignedPdf = await convertDocxToPdf(assignedDocx, { originalExtension: 'docx' })
+      assignedPdf = await stampPublishedManuscriptHeadersAndOrcid({
+        pdfBuffer: assignedPdf,
+        ...makeCtx({ volume_start_page: startPage, volume_end_page: endPage }),
+        journal: { short_name: 'IJIDCR' },
+      })
+      const assignedPages = getFooterWords(assignedPdf)
+      expect(assignedPages.length).toBe(totalPages)
+      assignedPages.forEach((p, idx) => {
+        const centeredNumbers = p.words.filter((w) => w.xMin >= p.pw * 0.35 && w.xMin <= p.pw * 0.65 && /^\d+$/.test(w.text))
+        expect(centeredNumbers).toEqual([])
+
+        const rightText = p.words
+          .filter((w) => w.xMin > p.pw * 0.6)
+          .map((w) => w.text)
+          .join(' ')
+        expect(rightText).toBe(`Page ${startPage + idx} of ${endPage}`)
+        expect(rightText).not.toContain('in Volume')
+      })
+    }, 30000)
   })
 })

@@ -1850,126 +1850,99 @@ export function updateDatesInDocument(doc, body, datesLine) {
   return datesUpdated
 }
 
+function removeElementChildrenByTag(parent, tagName, predicate = null) {
+  if (!parent) return
+  const els = Array.from(parent.getElementsByTagNameNS(W_NS, tagName))
+  for (const el of els) {
+    if (!predicate || predicate(el)) {
+      if (el.parentNode) el.parentNode.removeChild(el)
+    }
+  }
+}
+
 /**
- * Updates footer1.xml to ensure ASGARD branding styling and right-aligned page numbering.
+ * Removes default/centered page-number fields and tab stops from footer XML parts
+ * while preserving the left-side ASGARD branding and near-footer logo.
+ * Individual PDFs must show zero default page numbers; Volume Pagination is stamped
+ * conditionally on the bottom-right only after complete volume publication.
  */
 export function updateFooter(footerDoc) {
   if (!footerDoc) return
   const paragraphs = Array.from(footerDoc.getElementsByTagNameNS(W_NS, 'p'))
   for (const p of paragraphs) {
+    // Strip all simple and complex PAGE / NUMPAGES fields and pgNum elements
+    removeElementChildrenByTag(p, 'fldSimple', (fld) => {
+      const instr = (fld.getAttributeNS(W_NS, 'instr') || fld.getAttribute('w:instr') || '').toUpperCase()
+      return !instr || instr.includes('PAGE') || instr.includes('NUMPAGES')
+    })
+    removeElementChildrenByTag(p, 'pgNum')
+
+    const pPr = p.getElementsByTagNameNS(W_NS, 'pPr')[0]
+    if (pPr) {
+      removeElementChildrenByTag(pPr, 'tabs')
+    }
+
+    const runs = Array.from(p.getElementsByTagNameNS(W_NS, 'r'))
     const text = (p.textContent || '').trim()
+
     if (text.includes('ASGARD')) {
-      const prefix = p.prefix || 'w'
-
-      // 1. Set right tab stop at 10037 dxa
-      let pPr = p.getElementsByTagNameNS(W_NS, 'pPr')[0]
-      if (!pPr) {
-        pPr = footerDoc.createElementNS(W_NS, `${prefix}:pPr`)
-        p.insertBefore(pPr, p.firstChild)
-      }
-      let tabs = pPr.getElementsByTagNameNS(W_NS, 'tabs')[0]
-      if (!tabs) {
-        tabs = footerDoc.createElementNS(W_NS, `${prefix}:tabs`)
-        pPr.appendChild(tabs)
-      }
-      let rightTab = null
-      const tabList = Array.from(tabs.getElementsByTagNameNS(W_NS, 'tab'))
-      for (const t of tabList) {
-        if ((t.getAttributeNS(W_NS, 'val') || t.getAttribute(`${prefix}:val`)) === 'right') {
-          rightTab = t
-          break
-        }
-      }
-      if (!rightTab) {
-        rightTab = footerDoc.createElementNS(W_NS, `${prefix}:tab`)
-        tabs.appendChild(rightTab)
-      }
-      rightTab.setAttributeNS(W_NS, `${prefix}:val`, 'right')
-      rightTab.setAttributeNS(W_NS, `${prefix}:pos`, '10037')
-
-      // 2. Format ASGARD run with EB Garamond and Navy blue color
-      const runs = Array.from(p.getElementsByTagNameNS(W_NS, 'r'))
-      let asgardRun = null
+      let inPageComplexField = false
+      let sawAsgard = false
       for (const r of runs) {
+        const hasDrawing = r.getElementsByTagNameNS(W_NS, 'drawing').length > 0
+        if (hasDrawing) continue
+
+        const instrEls = Array.from(r.getElementsByTagNameNS(W_NS, 'instrText'))
+        if (instrEls.some((el) => /PAGE|NUMPAGES/i.test(el.textContent || ''))) {
+          inPageComplexField = true
+          if (r.parentNode) r.parentNode.removeChild(r)
+          continue
+        }
+        const fldChars = Array.from(r.getElementsByTagNameNS(W_NS, 'fldChar'))
+        if (fldChars.length > 0 && inPageComplexField) {
+          const fType = fldChars[0].getAttributeNS(W_NS, 'fldCharType') || fldChars[0].getAttribute('w:fldCharType') || ''
+          if (r.parentNode) r.parentNode.removeChild(r)
+          if (fType === 'end') inPageComplexField = false
+          continue
+        }
+        if (inPageComplexField) {
+          if (r.parentNode) r.parentNode.removeChild(r)
+          continue
+        }
+
         const rText = (r.textContent || '').trim()
         if (rText.includes('ASGARD')) {
-          asgardRun = r
+          sawAsgard = true
           setRunFont(footerDoc, r, EB_GARAMOND)
           setRunColor(footerDoc, r, '0B1B3A')
-        } else if (asgardRun && !r.getElementsByTagNameNS(W_NS, 'fldSimple').length && !r.getElementsByTagNameNS(W_NS, 'tab').length) {
-          // Remove stray spacer runs after ASGARD
+          continue
+        }
+
+        if (sawAsgard || r.getElementsByTagNameNS(W_NS, 'tab').length > 0 || /^page\b/i.test(rText) || /^\d+$/.test(rText)) {
           if (r.parentNode) r.parentNode.removeChild(r)
         }
       }
-
-      // 3. Check if page number field already exists
-      let hasPageField = false
-      const flds = Array.from(p.getElementsByTagNameNS(W_NS, 'fldSimple'))
-      for (const fld of flds) {
-        const instr = fld.getAttributeNS(W_NS, 'instr') || fld.getAttribute('w:instr') || ''
-        if (instr.includes('PAGE')) {
-          hasPageField = true
-          break
+    } else {
+      // Remove any standalone page-number runs/tabs in non-ASGARD footer paragraphs
+      for (const r of runs) {
+        if (r.getElementsByTagNameNS(W_NS, 'drawing').length > 0) continue
+        const rText = (r.textContent || '').trim()
+        const hasTab = r.getElementsByTagNameNS(W_NS, 'tab').length > 0
+        const hasPageInstr = Array.from(r.getElementsByTagNameNS(W_NS, 'instrText')).some((el) => /PAGE|NUMPAGES/i.test(el.textContent || ''))
+        if (hasTab || hasPageInstr || /^page(\s+\d+)?$/i.test(rText) || /^\d+$/.test(rText)) {
+          if (r.parentNode) r.parentNode.removeChild(r)
         }
-      }
-
-      if (!hasPageField) {
-        // Tab run to jump to right tab stop
-        const tabRun = footerDoc.createElementNS(W_NS, `${prefix}:r`)
-        const tabEl = footerDoc.createElementNS(W_NS, `${prefix}:tab`)
-        tabRun.appendChild(tabEl)
-        p.appendChild(tabRun)
-
-        // "Page " label run
-        const labelRun = footerDoc.createElementNS(W_NS, `${prefix}:r`)
-        const labelRPr = footerDoc.createElementNS(W_NS, `${prefix}:rPr`)
-        const labelFonts = footerDoc.createElementNS(W_NS, `${prefix}:rFonts`)
-        labelFonts.setAttributeNS(W_NS, `${prefix}:ascii`, EB_GARAMOND)
-        labelFonts.setAttributeNS(W_NS, `${prefix}:hAnsi`, EB_GARAMOND)
-        labelFonts.setAttributeNS(W_NS, `${prefix}:cs`, EB_GARAMOND)
-        labelRPr.appendChild(labelFonts)
-        const labelColor = footerDoc.createElementNS(W_NS, `${prefix}:color`)
-        labelColor.setAttributeNS(W_NS, `${prefix}:val`, '0B1B3A')
-        labelRPr.appendChild(labelColor)
-        const labelBold = footerDoc.createElementNS(W_NS, `${prefix}:b`)
-        labelRPr.appendChild(labelBold)
-        const labelSz = footerDoc.createElementNS(W_NS, `${prefix}:sz`)
-        labelSz.setAttributeNS(W_NS, `${prefix}:val`, '20')
-        labelRPr.appendChild(labelSz)
-        labelRun.appendChild(labelRPr)
-        const labelT = footerDoc.createElementNS(W_NS, `${prefix}:t`)
-        labelT.setAttribute('xml:space', 'preserve')
-        labelT.textContent = 'Page '
-        labelRun.appendChild(labelT)
-        p.appendChild(labelRun)
-
-        // Dynamic PAGE field
-        const fldSimple = footerDoc.createElementNS(W_NS, `${prefix}:fldSimple`)
-        fldSimple.setAttributeNS(W_NS, `${prefix}:instr`, 'PAGE')
-        const fieldRun = footerDoc.createElementNS(W_NS, `${prefix}:r`)
-        const fieldRPr = footerDoc.createElementNS(W_NS, `${prefix}:rPr`)
-        const fieldFonts = footerDoc.createElementNS(W_NS, `${prefix}:rFonts`)
-        fieldFonts.setAttributeNS(W_NS, `${prefix}:ascii`, EB_GARAMOND)
-        fieldFonts.setAttributeNS(W_NS, `${prefix}:hAnsi`, EB_GARAMOND)
-        fieldFonts.setAttributeNS(W_NS, `${prefix}:cs`, EB_GARAMOND)
-        fieldRPr.appendChild(fieldFonts)
-        const fieldColor = footerDoc.createElementNS(W_NS, `${prefix}:color`)
-        fieldColor.setAttributeNS(W_NS, `${prefix}:val`, '0B1B3A')
-        fieldRPr.appendChild(fieldColor)
-        const fieldBold = footerDoc.createElementNS(W_NS, `${prefix}:b`)
-        fieldRPr.appendChild(fieldBold)
-        const fieldSz = footerDoc.createElementNS(W_NS, `${prefix}:sz`)
-        fieldSz.setAttributeNS(W_NS, `${prefix}:val`, '20')
-        fieldRPr.appendChild(fieldSz)
-        fieldRun.appendChild(fieldRPr)
-        const fieldT = footerDoc.createElementNS(W_NS, `${prefix}:t`)
-        fieldT.textContent = '1'
-        fieldRun.appendChild(fieldT)
-        fldSimple.appendChild(fieldRun)
-        p.appendChild(fldSimple)
       }
     }
   }
+}
+
+function stripCenterTabsFromFooterStyle(stylesXmlStr) {
+  if (!stylesXmlStr) return stylesXmlStr
+  return stylesXmlStr.replace(
+    /(<w:style[^>]*w:styleId="Footer"[\s\S]*?)<w:tabs>[\s\S]*?<\/w:tabs>([\s\S]*?<\/w:style>)/gi,
+    '$1$2'
+  )
 }
 
 function ensureParagraphKeep(doc, pNode, { keepNext = false, keepLines = false } = {}) {
@@ -3188,14 +3161,36 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
       }
     }
 
-    // Replace Article ID & Vol / Issue
+    // Replace Article ID and Vol / Issue on one compact left-aligned row (Volume Pagination is footer-only)
     if (text.includes('Article ID: IJIDCR-26-00002') || text.includes('Article ID:')) {
-      const runs = p.getElementsByTagNameNS(W_NS, 'r')
+      const runs = Array.from(p.getElementsByTagNameNS(W_NS, 'r'))
       for (let i = 0; i < runs.length; i++) {
         const rText = getText(runs[i])
         if (rText.includes('Article ID:')) {
-          setText(doc, runs[i], `Article ID: ${articleId}         Vol. ${volume}, Issue ${issue} (${year})`)
+          const baseMeta = `Article ID: ${articleId}         Vol. ${volume}, Issue ${issue} (${year})`
+          setText(doc, runs[i], baseMeta)
           setRunFont(doc, runs[i], EB_GARAMOND)
+
+          const pPr = ensureParagraphPr(doc, p)
+          const pPrefix = pPr.prefix || p.prefix || 'w'
+          setParagraphSuppressAutoHyphens(doc, p)
+
+          // Ensure left alignment and remove any inherited/previous tab stops
+          const existingTabs = Array.from(pPr.getElementsByTagNameNS(W_NS, 'tabs'))
+          for (const t of existingTabs) pPr.removeChild(t)
+
+          let jc = pPr.getElementsByTagNameNS(W_NS, 'jc')[0]
+          if (!jc) {
+            jc = doc.createElementNS(W_NS, `${pPrefix}:jc`)
+            insertIntoParagraphPr(pPr, jc)
+          }
+          jc.setAttributeNS(W_NS, `${pPrefix}:val`, 'left')
+
+          // Scale slightly if long Article ID / multi-digit volume would approach the Crossref logo (>=473pt)
+          const charLen = baseMeta.length
+          const targetSz = charLen > 78 ? 15 : charLen > 68 ? 16 : 18
+          setRunFontSize(doc, runs[i], targetSz)
+          break
         }
       }
     }
@@ -3417,12 +3412,15 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
   // 6.4 Enforce EB Garamond as global font across entire document (preserving math fonts)
   enforceGlobalFont(doc, EB_GARAMOND)
 
-  // 7. Update Footer XML for near-footer logo ASGARD font and page numbering
-  if (footer1XmlStr) {
-    const footerDoc = parser.parseFromString(footer1XmlStr, 'text/xml')
+  // 7. Update all Footer XML parts (footer1.xml, etc.) to strip default page numbering
+  const footerPartNames = Object.keys(targetZip.files).filter((f) => /^word\/footer\d*\.xml$/i.test(f))
+  for (const footerPart of footerPartNames) {
+    const fXml = footerPart === 'word/footer1.xml' ? footer1XmlStr : await targetZip.file(footerPart)?.async('string')
+    if (!fXml) continue
+    const footerDoc = parser.parseFromString(fXml, 'text/xml')
     updateFooter(footerDoc)
     enforceGlobalFont(footerDoc, EB_GARAMOND)
-    targetZip.file('word/footer1.xml', serializer.serializeToString(footerDoc))
+    targetZip.file(footerPart, serializer.serializeToString(footerDoc))
   }
 
   // 7.5 Enable automatic hyphenation in settings.xml for narrow two-column text
@@ -3436,6 +3434,7 @@ export async function renderPublicationDocx({ templateBuffer = null, sourceDocxB
   if (stylesXmlStr) {
     stylesXmlStr = replaceDocumentFonts(stylesXmlStr, EB_GARAMOND)
     stylesXmlStr = updateNormalStyleFontSize(stylesXmlStr, 20)
+    stylesXmlStr = stripCenterTabsFromFooterStyle(stylesXmlStr)
     targetZip.file('word/styles.xml', stylesXmlStr)
   }
   let stylesEffXmlStr = await targetZip.file('word/stylesWithEffects.xml')?.async('string')

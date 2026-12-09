@@ -1,6 +1,8 @@
 import pool from '../../config/db.js'
 import cloudinary from '../../config/cloudinary.js'
 import { buildCanonicalDoiUrl } from '../publications/doi.service.js'
+import { formatVolumePaginationLabel } from '../publications/volume-pagination.utils.js'
+import { getVolumeBookDownloadUrl, getVolumeBookViewUrl } from '../publications/volume-book.storage.js'
 
 function buildFileUrls(file) {
   if (!file || !file.public_id) return null
@@ -26,6 +28,58 @@ function buildFileUrls(file) {
   }
 }
 
+function buildVolumeBookInfo(row) {
+  if (!row || !row.vb_id || !row.vb_public_id) return null
+  return {
+    id: row.vb_id,
+    publication_year: Number(row.vb_publication_year),
+    volume: Number(row.vb_volume),
+    version: Number(row.vb_version),
+    status: 'published',
+    total_articles: Number(row.vb_total_articles || 0),
+    total_article_pages: Number(row.vb_total_article_pages || 0),
+    front_matter_pages: Number(row.vb_front_matter_pages || 0),
+    total_book_pages: Number(row.vb_total_book_pages || 0),
+    published_at: row.vb_published_at || null,
+    download_url: getVolumeBookDownloadUrl(row.vb_public_id, row.vb_resource_type || 'raw'),
+    view_url: getVolumeBookViewUrl(row.vb_public_id, row.vb_resource_type || 'raw'),
+  }
+}
+
+function formatPublicArticleRow(r) {
+  const fileInfo = buildFileUrls(r.primary_file)
+  const startPage = r.volume_start_page ? Number(r.volume_start_page) : null
+  const endPage = r.volume_end_page ? Number(r.volume_end_page) : null
+  const paginationLabel = formatVolumePaginationLabel(startPage, endPage)
+  const volumeBook = buildVolumeBookInfo(r)
+
+  const cleaned = { ...r }
+  delete cleaned.vb_id
+  delete cleaned.vb_publication_year
+  delete cleaned.vb_volume
+  delete cleaned.vb_version
+  delete cleaned.vb_public_id
+  delete cleaned.vb_resource_type
+  delete cleaned.vb_total_articles
+  delete cleaned.vb_total_article_pages
+  delete cleaned.vb_front_matter_pages
+  delete cleaned.vb_total_book_pages
+  delete cleaned.vb_published_at
+
+  return {
+    ...cleaned,
+    volume_start_page: paginationLabel ? startPage : null,
+    volume_end_page: paginationLabel ? endPage : null,
+    volume_pagination_label: paginationLabel,
+    volume_book: volumeBook,
+    doi_url: r.doi ? buildCanonicalDoiUrl(r.doi) : null,
+    file_url: fileInfo?.download_url || null,
+    download_url: fileInfo?.download_url || null,
+    view_url: fileInfo?.view_url || null,
+    original_filename: fileInfo?.original_filename || null,
+  }
+}
+
 /**
  * Returns all published manuscripts with their authors and primary file download links, ordered newest first.
  */
@@ -45,6 +99,19 @@ export async function getPublishedArticles() {
       p.publication_year,
       p.published_month_from,
       p.published_month_to,
+      COALESCE(jvba.start_page, p.volume_start_page) AS volume_start_page,
+      COALESCE(jvba.end_page, p.volume_end_page) AS volume_end_page,
+      jvb.id AS vb_id,
+      jvb.publication_year AS vb_publication_year,
+      jvb.volume AS vb_volume,
+      jvb.version AS vb_version,
+      jvb.public_id AS vb_public_id,
+      jvb.resource_type AS vb_resource_type,
+      jvb.total_articles AS vb_total_articles,
+      jvb.total_article_pages AS vb_total_article_pages,
+      jvb.front_matter_pages AS vb_front_matter_pages,
+      jvb.total_book_pages AS vb_total_book_pages,
+      jvb.published_at AS vb_published_at,
       CASE
         WHEN p.doi_status = 'registered' AND p.doi_environment = 'production' THEN p.doi
         ELSE NULL
@@ -72,10 +139,17 @@ export async function getPublishedArticles() {
         )
         FROM manuscript_files mf
         WHERE mf.manuscript_id = m.id
-          AND mf.file_type = 'published_manuscript'
-          AND (LOWER(mf.format) = 'pdf' OR mf.mime_type = 'application/pdf' OR LOWER(mf.original_filename) LIKE '%.pdf')
+          AND (
+            mf.id = p.document_file_id
+            OR (
+              mf.file_type = 'published_manuscript'
+              AND (LOWER(mf.format) = 'pdf' OR mf.mime_type = 'application/pdf' OR LOWER(mf.original_filename) LIKE '%.pdf')
+            )
+          )
           AND mf.is_accessible = true
-        ORDER BY mf.uploaded_at DESC
+        ORDER BY
+          CASE WHEN mf.id = p.document_file_id THEN 0 ELSE 1 END ASC,
+          mf.uploaded_at DESC
         LIMIT 1
       ) AS primary_file
     FROM manuscripts m
@@ -83,22 +157,21 @@ export async function getPublishedArticles() {
     LEFT JOIN manuscript_authors ma ON ma.manuscript_id = m.id
     LEFT JOIN users u ON u.id = ma.user_id
     LEFT JOIN publications p ON p.manuscript_id = m.id
+    LEFT JOIN journal_volume_books jvb
+      ON jvb.publication_year = p.publication_year
+      AND jvb.volume = p.volume
+      AND jvb.is_current = true
+      AND jvb.status = 'published'
+    LEFT JOIN journal_volume_book_articles jvba
+      ON jvba.volume_book_id = jvb.id
+      AND jvba.manuscript_id = m.id
     WHERE m.current_status = 'published'
-    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url
+    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url, p.document_file_id, p.volume_start_page, p.volume_end_page,
+             jvba.start_page, jvba.end_page, jvb.id, jvb.publication_year, jvb.volume, jvb.version, jvb.public_id, jvb.resource_type, jvb.total_articles, jvb.total_article_pages, jvb.front_matter_pages, jvb.total_book_pages, jvb.published_at
     ORDER BY COALESCE(p.published_at, m.updated_at) DESC
   `)
 
-  return rows.map(r => {
-    const fileInfo = buildFileUrls(r.primary_file)
-    return {
-      ...r,
-      doi_url: r.doi ? buildCanonicalDoiUrl(r.doi) : null,
-      file_url: fileInfo?.download_url || null,
-      download_url: fileInfo?.download_url || null,
-      view_url: fileInfo?.view_url || null,
-      original_filename: fileInfo?.original_filename || null,
-    }
-  })
+  return rows.map(formatPublicArticleRow)
 }
 
 /**
@@ -120,6 +193,19 @@ export async function getPublishedArticleById(id) {
       p.publication_year,
       p.published_month_from,
       p.published_month_to,
+      COALESCE(jvba.start_page, p.volume_start_page) AS volume_start_page,
+      COALESCE(jvba.end_page, p.volume_end_page) AS volume_end_page,
+      jvb.id AS vb_id,
+      jvb.publication_year AS vb_publication_year,
+      jvb.volume AS vb_volume,
+      jvb.version AS vb_version,
+      jvb.public_id AS vb_public_id,
+      jvb.resource_type AS vb_resource_type,
+      jvb.total_articles AS vb_total_articles,
+      jvb.total_article_pages AS vb_total_article_pages,
+      jvb.front_matter_pages AS vb_front_matter_pages,
+      jvb.total_book_pages AS vb_total_book_pages,
+      jvb.published_at AS vb_published_at,
       CASE
         WHEN p.doi_status = 'registered' AND p.doi_environment = 'production' THEN p.doi
         ELSE NULL
@@ -147,10 +233,17 @@ export async function getPublishedArticleById(id) {
         )
         FROM manuscript_files mf
         WHERE mf.manuscript_id = m.id
-          AND mf.file_type = 'published_manuscript'
-          AND (LOWER(mf.format) = 'pdf' OR mf.mime_type = 'application/pdf' OR LOWER(mf.original_filename) LIKE '%.pdf')
+          AND (
+            mf.id = p.document_file_id
+            OR (
+              mf.file_type = 'published_manuscript'
+              AND (LOWER(mf.format) = 'pdf' OR mf.mime_type = 'application/pdf' OR LOWER(mf.original_filename) LIKE '%.pdf')
+            )
+          )
           AND mf.is_accessible = true
-        ORDER BY mf.uploaded_at DESC
+        ORDER BY
+          CASE WHEN mf.id = p.document_file_id THEN 0 ELSE 1 END ASC,
+          mf.uploaded_at DESC
         LIMIT 1
       ) AS primary_file
     FROM manuscripts m
@@ -158,22 +251,21 @@ export async function getPublishedArticleById(id) {
     LEFT JOIN manuscript_authors ma ON ma.manuscript_id = m.id
     LEFT JOIN users u ON u.id = ma.user_id
     LEFT JOIN publications p ON p.manuscript_id = m.id
+    LEFT JOIN journal_volume_books jvb
+      ON jvb.publication_year = p.publication_year
+      AND jvb.volume = p.volume
+      AND jvb.is_current = true
+      AND jvb.status = 'published'
+    LEFT JOIN journal_volume_book_articles jvba
+      ON jvba.volume_book_id = jvb.id
+      AND jvba.manuscript_id = m.id
     WHERE m.id = $1 AND m.current_status = 'published'
-    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url
+    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url, p.document_file_id, p.volume_start_page, p.volume_end_page,
+             jvba.start_page, jvba.end_page, jvb.id, jvb.publication_year, jvb.volume, jvb.version, jvb.public_id, jvb.resource_type, jvb.total_articles, jvb.total_article_pages, jvb.front_matter_pages, jvb.total_book_pages, jvb.published_at
   `, [id])
 
   if (!rows.length) return null
-
-  const r = rows[0]
-  const fileInfo = buildFileUrls(r.primary_file)
-  return {
-    ...r,
-    doi_url: r.doi ? buildCanonicalDoiUrl(r.doi) : null,
-    file_url: fileInfo?.download_url || null,
-    download_url: fileInfo?.download_url || null,
-    view_url: fileInfo?.view_url || null,
-    original_filename: fileInfo?.original_filename || null,
-  }
+  return formatPublicArticleRow(rows[0])
 }
 
 /**
@@ -195,6 +287,8 @@ export async function getFeaturedArticles(limit = 6) {
       p.publication_year,
       p.published_month_from,
       p.published_month_to,
+      COALESCE(jvba.start_page, p.volume_start_page) AS volume_start_page,
+      COALESCE(jvba.end_page, p.volume_end_page) AS volume_end_page,
       CASE
         WHEN p.doi_status = 'registered' AND p.doi_environment = 'production' THEN p.doi
         ELSE NULL
@@ -222,10 +316,17 @@ export async function getFeaturedArticles(limit = 6) {
         )
         FROM manuscript_files mf
         WHERE mf.manuscript_id = m.id
-          AND mf.file_type = 'published_manuscript'
-          AND (LOWER(mf.format) = 'pdf' OR mf.mime_type = 'application/pdf' OR LOWER(mf.original_filename) LIKE '%.pdf')
+          AND (
+            mf.id = p.document_file_id
+            OR (
+              mf.file_type = 'published_manuscript'
+              AND (LOWER(mf.format) = 'pdf' OR mf.mime_type = 'application/pdf' OR LOWER(mf.original_filename) LIKE '%.pdf')
+            )
+          )
           AND mf.is_accessible = true
-        ORDER BY mf.uploaded_at DESC
+        ORDER BY
+          CASE WHEN mf.id = p.document_file_id THEN 0 ELSE 1 END ASC,
+          mf.uploaded_at DESC
         LIMIT 1
       ) AS primary_file
     FROM manuscripts m
@@ -233,16 +334,30 @@ export async function getFeaturedArticles(limit = 6) {
     LEFT JOIN manuscript_authors ma ON ma.manuscript_id = m.id
     LEFT JOIN users u ON u.id = ma.user_id
     LEFT JOIN publications p ON p.manuscript_id = m.id
+    LEFT JOIN journal_volume_books jvb
+      ON jvb.publication_year = p.publication_year
+      AND jvb.volume = p.volume
+      AND jvb.is_current = true
+      AND jvb.status = 'published'
+    LEFT JOIN journal_volume_book_articles jvba
+      ON jvba.volume_book_id = jvb.id
+      AND jvba.manuscript_id = m.id
     WHERE m.current_status = 'published'
-    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url
+    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url, p.document_file_id, p.volume_start_page, p.volume_end_page, jvba.start_page, jvba.end_page
     ORDER BY COALESCE(p.published_at, m.updated_at) DESC
     LIMIT $1
   `, [limit])
 
   return rows.map(r => {
     const fileInfo = buildFileUrls(r.primary_file)
+    const startPage = r.volume_start_page ? Number(r.volume_start_page) : null
+    const endPage = r.volume_end_page ? Number(r.volume_end_page) : null
+    const paginationLabel = formatVolumePaginationLabel(startPage, endPage)
     return {
       ...r,
+      volume_start_page: paginationLabel ? startPage : null,
+      volume_end_page: paginationLabel ? endPage : null,
+      volume_pagination_label: paginationLabel,
       doi_url: r.doi ? buildCanonicalDoiUrl(r.doi) : null,
       file_url: fileInfo?.download_url || null,
       download_url: fileInfo?.download_url || null,

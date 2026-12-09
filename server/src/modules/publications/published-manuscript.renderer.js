@@ -569,7 +569,6 @@ export async function renderBrandedManuscriptPdf({
 
       const idW = fontBold.widthOfTextAtSize(idText, 7.5)
       const certW = fontBold.widthOfTextAtSize(certText, 7.5)
-      const volW = fontRegular.widthOfTextAtSize(volIssueText, 6.5)
 
       page.drawText(idText, {
         x: width - margin - idW,
@@ -587,6 +586,7 @@ export async function renderBrandedManuscriptPdf({
         color: GOLD,
       })
 
+      const volW = fontRegular.widthOfTextAtSize(volIssueText, 6.5)
       page.drawText(volIssueText, {
         x: width - margin - volW,
         y: height - 38,
@@ -715,14 +715,13 @@ export async function renderBrandedManuscriptPdf({
       })
     }
 
-    const pageText = `Page ${i + 1} of ${totalPages}`
-    const pageW = fontBold.widthOfTextAtSize(pageText, 7)
-    page.drawText(pageText, {
-      x: width - margin - pageW,
+    drawConditionalVolumePaginationFooter(page, {
+      pageIndex: i,
+      volumeStartPage: publication.volume_start_page,
+      volumeEndPage: publication.volume_end_page,
+      fontBold,
+      rightMargin: margin,
       y: 16,
-      size: 7,
-      font: fontBold,
-      color: NAVY,
     })
   }
 
@@ -738,8 +737,41 @@ export async function renderBrandedManuscriptPdf({
 }
 
 /**
- * Stamps Page 2+ running head rule with author names (2 authors per page)
- * and Page 1 author ORCID icons + interactive clickable links onto a generated PDF.
+ * Stamps the approved bottom-right "Page X of Y" Volume Pagination footer on an
+ * individual manuscript page ONLY when valid published volume pagination is assigned.
+ * When unassigned (before complete volume publication), nothing is drawn.
+ */
+export function drawConditionalVolumePaginationFooter(
+  page,
+  { pageIndex = 0, volumeStartPage, volumeEndPage, fontBold, rightMargin = 46.8, y = 20 } = {}
+) {
+  const start = Number(volumeStartPage)
+  const end = Number(volumeEndPage)
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || !fontBold) {
+    return null
+  }
+
+  const currentVolPage = start + Math.max(0, Number(pageIndex) || 0)
+  const footerText = `Page ${currentVolPage} of ${end}`
+  const fontSize = 10.5
+  const { width } = page.getSize()
+  const textWidth = fontBold.widthOfTextAtSize(footerText, fontSize)
+
+  page.drawText(footerText, {
+    x: width - rightMargin - textWidth,
+    y,
+    size: fontSize,
+    font: fontBold,
+    color: NAVY,
+  })
+
+  return footerText
+}
+
+/**
+ * Stamps Page 2+ running head rule with author names (2 authors per page),
+ * Page 1 author ORCID icons + interactive clickable links, and conditional
+ * bottom-right "Page X of Y" Volume Pagination (only when published in a volume).
  *
  * @param {Object} params
  * @param {Buffer} params.pdfBuffer - PDF document buffer
@@ -754,7 +786,7 @@ export async function stampPublishedManuscriptHeadersAndOrcid({
   authors = [],
   journal = {},
   manuscript: _manuscript = {},
-  publication: _publication = {},
+  publication = {},
 }) {
   if (!Buffer.isBuffer(pdfBuffer) || pdfBuffer.length === 0) {
     return pdfBuffer
@@ -804,6 +836,18 @@ export async function stampPublishedManuscriptHeadersAndOrcid({
         size: 7.5,
         font: fontBold,
         color: BLACK,
+      })
+    }
+
+    // 3. All pages: Stamp bottom-right "Page X of Y" ONLY when volume pagination is assigned
+    for (let i = 0; i < totalPages; i++) {
+      drawConditionalVolumePaginationFooter(pages[i], {
+        pageIndex: i,
+        volumeStartPage: publication?.volume_start_page,
+        volumeEndPage: publication?.volume_end_page,
+        fontBold,
+        rightMargin: 46.8,
+        y: 20,
       })
     }
 

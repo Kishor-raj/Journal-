@@ -3,106 +3,11 @@ import { useNavigate, Link } from 'react-router-dom'
 import { publicService } from '../../services/publicService.js'
 import { resolveVolumeMonthRange } from '../../shared/utils/publicationMonths'
 
-/* ─── Default 2026 Volume 1 Issue 1 Archive Collection ─── */
-const INITIAL_ARCHIVE_DATA = [
-  {
-    id: 'vol-1',
-    title: 'Volume 1 (2026)',
-    year: 2026,
-    meta: 'Current Volume · Issue 1 Available',
-    issues: [
-      {
-        id: 'vol-1-iss-1',
-        name: 'Issue 1 (2026)',
-        tag: 'Volume 1 Issue 1 · Published · Open Access',
-        articles: [
-          {
-            id: 'art-101',
-            title: 'cyberdude: Multi-Agent Neural Synthesis and Distributed Cognitive Workflows in Scaled Enterprise Systems',
-            category: 'Case Study',
-            code: 'IJIDCR-26-0002',
-            date: 'September 11, 2026',
-            status: 'Published · Open Access',
-            abstract: 'This paper presents a formal analysis and verification framework for multi-round reviewer cycles, automated editorial workflows, and distributed agentic synthesis. We detail comprehensive performance metrics and validation proofs across multiple stress environments.',
-            keywords: 'AI, Distributed Systems, Multi-Round Review, Agentic Workflows',
-            authors: [
-              { name: 'Eswar A.', corresponding: true, affiliation: 'Department of Computing, Asgard Research Institute' },
-              { name: 'Eswaran A.', corresponding: false, affiliation: 'Department of Computer Science & Engineering' },
-            ],
-            pdfUrl: '',
-          },
-          {
-            id: 'art-102',
-            title: 'Optimized Vision-Language Models for Real-time Edge Diagnostics in Medical Imaging',
-            category: 'Research Article',
-            code: 'IJIDCR-26-0003',
-            date: 'September 08, 2026',
-            status: 'Published · Open Access',
-            abstract: 'Edge-native quantized multimodal transformers achieve 94.2% diagnostic accuracy on distributed radiology cohorts with latency under 12ms per frame.',
-            keywords: 'Computer Vision, Edge Computing, Medical Diagnostics, Transformers',
-            authors: [
-              { name: 'Dr. Sarah Jenkins', corresponding: true, affiliation: 'Institute of Biomedical Computing, Zurich' },
-              { name: 'Prof. Michael Chang', corresponding: false, affiliation: 'Centre for Intelligent Systems, MIT' },
-              { name: 'Kavitha R.', corresponding: false, affiliation: 'Department of Electrical Engineering' },
-            ],
-            pdfUrl: '',
-          },
-          {
-            id: 'art-103',
-            title: 'Cryptographic Integrity Verification in Decentralized Academic Repositories',
-            category: 'Review Article',
-            code: 'IJIDCR-26-0004',
-            date: 'September 02, 2026',
-            status: 'Published · Open Access',
-            abstract: 'A comprehensive survey of zero-knowledge proofs, merkle-dag hashing structures, and decentralized identifier standards for tamper-proof peer review trails.',
-            keywords: 'Cryptography, Zero-Knowledge Proofs, Data Integrity, Blockchain',
-            authors: [
-              { name: 'Alexander Wright', corresponding: true, affiliation: 'Oxford Cryptography Lab' },
-              { name: 'Elena Rostova', corresponding: false, affiliation: 'Cybersecurity Department, TU Munich' },
-            ],
-            pdfUrl: '',
-          },
-          {
-            id: 'art-104',
-            title: 'Adaptive Resource Scheduling in Green Cloud Data Centers using Deep Reinforcement Learning',
-            category: 'Research Article',
-            code: 'IJIDCR-26-0005',
-            date: 'August 28, 2026',
-            status: 'Published · Open Access',
-            abstract: 'We propose EcoSched, an asynchronous policy-gradient resource manager that reduces energy footprints across hyperscale server clusters by 28.4%.',
-            keywords: 'Green Cloud, Reinforcement Learning, Energy Efficiency, Cloud Computing',
-            authors: [
-              { name: 'Dr. Tariq Al-Mansoor', corresponding: true, affiliation: 'School of Sustainable Tech, Dubai' },
-              { name: 'Hannah Schmidt', corresponding: false, affiliation: 'Sustainable Computing Lab, Berlin' },
-            ],
-            pdfUrl: '',
-          },
-          {
-            id: 'art-105',
-            title: 'Robust Cyber-Physical Security for Distributed Smart Power Grids',
-            category: 'Methodology',
-            code: 'IJIDCR-26-0006',
-            date: 'August 20, 2026',
-            status: 'Published · Open Access',
-            abstract: 'An anomaly detection architecture combining graph neural networks and spatial-temporal state estimation for smart grid resilience against advanced persistent threats.',
-            keywords: 'Smart Grid, Graph Neural Networks, Cyber-Physical Security, Resilience',
-            authors: [
-              { name: 'Prof. Daniel Evans', corresponding: true, affiliation: 'Smart Energy Institute, London' },
-              { name: 'Priya Sharma', corresponding: false, affiliation: 'Department of Electrical Engineering, IIT' },
-            ],
-            pdfUrl: '',
-          },
-        ],
-      },
-    ],
-  },
-]
-
 export default function Archives() {
   const navigate = useNavigate()
-  const [archiveData, setArchiveData] = useState(INITIAL_ARCHIVE_DATA)
+  const [archiveData, setArchiveData] = useState([])
   const [searchQuery, setSearchQuery] = useState('')
-  const [openIssues, setOpenIssues] = useState({ 'vol-1-iss-1': true })
+  const [openIssues, setOpenIssues] = useState({})
   const [expandedAbstracts, setExpandedAbstracts] = useState({})
   const [toast, setToast] = useState({ show: false, message: '', type: 'info' })
   const [loading, setLoading] = useState(true)
@@ -121,7 +26,15 @@ export default function Archives() {
 
     async function fetchPublishedData() {
       try {
-        const liveArticles = await publicService.getPublishedArticles()
+        const [liveArticles, releasedBooks] = await Promise.all([
+          publicService.getPublishedArticles(),
+          publicService.getVolumeBooks().catch(() => []),
+        ])
+        const booksByYearVol = new Map(
+          (Array.isArray(releasedBooks) ? releasedBooks : [])
+            .filter(b => b?.status === 'published' && b?.download_url)
+            .map(b => [`${b.publication_year}-${b.volume}`, b])
+        )
         if (isMounted && Array.isArray(liveArticles) && liveArticles.length > 0) {
           // Map real original articles from DB
           const formatted = liveArticles.map(m => {
@@ -137,6 +50,12 @@ export default function Archives() {
                   affiliation: a.institution || a.department || 'Academic Researcher',
                 }))
               : [{ name: 'Editorial Author', corresponding: true, affiliation: 'IJIDCR Editorial Board' }]
+
+            const volStart = Number(m.volume_start_page)
+            const volEnd = Number(m.volume_end_page)
+            const hasVolRange = Number.isInteger(volStart) && Number.isInteger(volEnd) && volStart >= 1 && volEnd >= volStart
+            const paginationLabel =
+              m.volume_pagination_label || (hasVolRange ? `Volume Pagination: ${volStart}\u2013${volEnd}` : null)
 
             return {
               id: String(m.id),
@@ -156,6 +75,9 @@ export default function Archives() {
               publicationYear: m.publication_year || 2026,
               publishedMonthFrom: m.published_month_from || '',
               publishedMonthTo: m.published_month_to || '',
+              volumeStartPage: hasVolRange ? volStart : null,
+              volumeEndPage: hasVolRange ? volEnd : null,
+              volumePaginationLabel: paginationLabel,
               doi: m.doi || null,
               doiUrl: m.doi_url || (m.doi ? `https://doi.org/${m.doi}` : null),
             }
@@ -189,8 +111,11 @@ export default function Archives() {
             const sortedIssues = [...volData.issues.entries()].sort((a, b) => b[0] - a[0])
             const allVolArticles = sortedIssues.flatMap(([, arts]) => arts)
             const volMonthRange = resolveVolumeMonthRange(allVolArticles)
+            const matchedBook = booksByYearVol.get(`${volData.year}-${volNum}`) || null
             return {
               id: `vol-${volNum}`,
+              volumeNumber: volNum,
+              volumeBook: matchedBook,
               title: volMonthRange
                 ? `Volume ${volNum} (${volMonthRange})`
                 : `Volume ${volNum} (${volData.year})`,
@@ -199,23 +124,33 @@ export default function Archives() {
                 ? `${volData.year} · ${sortedIssues.length} Issue${sortedIssues.length > 1 ? 's' : ''} Available`
                 : `${sortedIssues.length} Issue${sortedIssues.length > 1 ? 's' : ''} Available`,
               issues: sortedIssues.map(([issNum, articles]) => {
-                const issueMonthRange = resolveVolumeMonthRange(articles)
+                const sortedIssueArticles = [...articles].sort((a, b) => {
+                  if (a.volumeStartPage && b.volumeStartPage) return a.volumeStartPage - b.volumeStartPage
+                  return 0
+                })
+                const issueMonthRange = resolveVolumeMonthRange(sortedIssueArticles)
                 return {
                   id: `vol-${volNum}-iss-${issNum}`,
                   name: issueMonthRange
                     ? `Issue ${issNum} (${issueMonthRange} ${volData.year})`
                     : `Issue ${issNum} (${volData.year})`,
                   tag: `Volume ${volNum} Issue ${issNum} · Published · Open Access`,
-                  articles,
+                  articles: sortedIssueArticles,
                 }
               }),
             }
           })
 
           setArchiveData(dynamicArchive)
+          if (dynamicArchive.length > 0 && dynamicArchive[0].issues.length > 0) {
+            const firstIssueId = dynamicArchive[0].issues[0].id
+            setOpenIssues(prev => (Object.keys(prev).length === 0 ? { [firstIssueId]: true } : prev))
+          }
+        } else if (isMounted && Array.isArray(liveArticles)) {
+          setArchiveData([])
         }
       } catch (err) {
-        console.warn('Using initial archive dataset:', err)
+        console.warn('Failed to fetch archive dataset:', err)
       } finally {
         if (isMounted) setLoading(false)
       }
@@ -383,7 +318,20 @@ export default function Archives() {
         </div>
 
         {/* Volume Cards Listing */}
-        {filteredData.length === 0 ? (
+        {loading ? (
+          <div
+            style={{
+              textAlign: 'center',
+              padding: '48px 20px',
+              background: '#FFFFFF',
+              border: '1px solid #E6E1D6',
+              color: '#6B7288',
+              fontSize: '15px',
+            }}
+          >
+            Loading archive records...
+          </div>
+        ) : filteredData.length === 0 ? (
           <div
             style={{
               textAlign: 'center',
@@ -395,7 +343,9 @@ export default function Archives() {
               fontSize: '15px',
             }}
           >
-            No archive records found matching "{searchQuery}". Try searching by another keyword.
+            {searchQuery
+              ? `No archive records found matching "${searchQuery}". Try searching by another keyword.`
+              : 'No published volume archives are available yet.'}
           </div>
         ) : (
           filteredData.map(vol => {
@@ -455,8 +405,33 @@ export default function Archives() {
                     </div>
                   </div>
 
-                  {/* Issue Trigger Buttons */}
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {/* Issue Trigger Buttons + Released Complete Volume Book Link */}
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    {vol.volumeBook && vol.volumeBook.status === 'published' && vol.volumeBook.download_url && (
+                      <a
+                        href={vol.volumeBook.download_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{
+                          background: '#C4A24C',
+                          border: '1px solid #C4A24C',
+                          color: '#0B1B3A',
+                          fontFamily: 'Jost, sans-serif',
+                          fontSize: '12px',
+                          letterSpacing: '0.04em',
+                          fontWeight: 700,
+                          padding: '8px 14px',
+                          textDecoration: 'none',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          borderRadius: '2px',
+                        }}
+                      >
+                        <i className="fa-solid fa-file-pdf" />
+                        Download Complete Volume ({vol.volumeBook.total_article_pages} pp.)
+                      </a>
+                    )}
                     {vol.issues.map(issue => {
                       const isOpen = Boolean(openIssues[issue.id])
                       return (
@@ -603,6 +578,14 @@ export default function Archives() {
                                   <span>{art.code}</span>
                                   <span>·</span>
                                   <span>{art.date}</span>
+                                  {art.volumePaginationLabel && (
+                                    <>
+                                      <span>·</span>
+                                      <span style={{ color: '#0B1B3A', fontWeight: 600 }}>
+                                        {art.volumePaginationLabel}
+                                      </span>
+                                    </>
+                                  )}
                                   {art.doi && (
                                     <>
                                       <span>·</span>

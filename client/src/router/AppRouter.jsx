@@ -39,6 +39,7 @@ import AuditLogs from '../features/admin/AuditLogs'
 import JournalSettings from '../features/admin/JournalSettings'
 import ContactInquiries from '../features/admin/ContactInquiries'
 import PublishedDocuments from '../features/admin/PublishedDocuments'
+import VolumeBooks from '../features/publications/VolumeBooks'
 
 import NotificationHistory from '../features/admin/notifications/NotificationHistory'
 import NotificationDetail from '../features/admin/notifications/NotificationDetail'
@@ -129,6 +130,7 @@ function AppRouter() {
         <Route path="/admin/dashboard" element={<ProtectedRoute allowedRoles={['admin']}><AdminDashboard /></ProtectedRoute>} />
         <Route path="/admin/users" element={<ProtectedRoute allowedRoles={['admin']}><UserManagement /></ProtectedRoute>} />
         <Route path="/admin/published-documents" element={<ProtectedRoute allowedRoles={['admin']}><PublishedDocuments /></ProtectedRoute>} />
+        <Route path="/admin/volume-books" element={<ProtectedRoute allowedRoles={['admin']}><VolumeBooks /></ProtectedRoute>} />
         <Route path="/admin/editorial-applications" element={<ProtectedRoute allowedRoles={['admin']}><EditorialApplications /></ProtectedRoute>} />
         <Route path="/admin/editorial-applications/:id" element={<ProtectedRoute allowedRoles={['admin']}><EditorialApplicationDetail /></ProtectedRoute>} />
         <Route path="/admin/audit-logs" element={<ProtectedRoute allowedRoles={['admin']}><AuditLogs /></ProtectedRoute>} />
@@ -174,6 +176,7 @@ function AppRouter() {
         <Route path="/editor/decisions" element={<ProtectedRoute allowedRoles={['editor']}><DecisionQueue /></ProtectedRoute>} />
         <Route path="/editor/notifications" element={<ProtectedRoute allowedRoles={['editor']}><EditorNotifications /></ProtectedRoute>} />
         <Route path="/editor/accepted" element={<ProtectedRoute allowedRoles={['editor']}><AcceptedManuscripts /></ProtectedRoute>} />
+        <Route path="/editor/volume-books" element={<ProtectedRoute allowedRoles={['editor']}><VolumeBooks /></ProtectedRoute>} />
         <Route path="/editor/manuscripts/:id" element={<ProtectedRoute allowedRoles={['editor']}><EditorManuscriptDetail /></ProtectedRoute>} />
         <Route path="/editor/manuscripts/:id/invite" element={<ProtectedRoute allowedRoles={['editor']}><ReviewerSelectionPanel /></ProtectedRoute>} />
         <Route path="/editor/manuscripts/:id/decision" element={<ProtectedRoute allowedRoles={['editor']}><DecisionPanel /></ProtectedRoute>} />

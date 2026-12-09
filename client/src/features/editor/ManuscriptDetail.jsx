@@ -26,8 +26,10 @@ import {
 const styles = {
   page: {
     fontFamily: 'var(--font-body)',
-    padding: '40px',
+    padding: 'clamp(14px, 3vw, 40px)',
     maxWidth: '1100px',
+    width: '100%',
+    boxSizing: 'border-box',
     margin: '0 auto',
   },
   subtitle: {
@@ -39,8 +41,9 @@ const styles = {
     background: 'var(--color-surface)',
     borderRadius: 'var(--radius-lg)',
     boxShadow: 'var(--shadow-elevated)',
-    padding: '24px',
+    padding: 'clamp(14px, 2.5vw, 24px)',
     marginBottom: '24px',
+    boxSizing: 'border-box',
   },
   sectionTitle: {
     fontFamily: 'var(--font-display)',
@@ -51,7 +54,7 @@ const styles = {
   },
   metaGrid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))',
+    gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 200px), 1fr))',
     gap: '16px',
   },
   metaItem: {
@@ -582,7 +585,7 @@ export default function ManuscriptDetail() {
           </div>
 
           <div style={{ background: '#F8F9FA', border: '1px solid var(--color-rule-grey)', borderRadius: 'var(--radius-sm)', padding: '16px', marginBottom: '12px' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginBottom: '14px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 180px), 1fr))', gap: '12px', marginBottom: '14px' }}>
               <div>
                 <span style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase' }}>Issue / Volume</span>
                 <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-ink-navy)', marginTop: '2px' }}>
@@ -751,15 +754,16 @@ export default function ManuscriptDetail() {
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
-                    padding: '14px 16px',
+                    padding: 'clamp(12px, 2vw, 16px)',
                     border: '1px solid var(--color-rule-grey)',
                     borderRadius: 'var(--radius-md)',
                     background: isLatest && info.label.includes('Revision') ? '#FAF7FF' : 'var(--color-surface)',
-                    gap: '16px',
+                    gap: '12px 16px',
                     flexWrap: 'wrap',
+                    boxSizing: 'border-box',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', minWidth: 0, flex: '1 1 240px' }}>
                     <div
                       style={{
                         width: '36px',
@@ -778,7 +782,7 @@ export default function ManuscriptDetail() {
                       <i className={`fas ${info.icon}`} />
                     </div>
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '6px' }}>
                         <span
                           style={{
                             fontSize: '11px',
@@ -788,6 +792,9 @@ export default function ManuscriptDetail() {
                             background: info.badgeBg,
                             color: info.badgeColor,
                             letterSpacing: '0.02em',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            whiteSpace: 'nowrap',
                           }}
                         >
                           {info.label}
@@ -804,21 +811,60 @@ export default function ManuscriptDetail() {
                               display: 'inline-flex',
                               alignItems: 'center',
                               gap: '4px',
+                              whiteSpace: 'nowrap',
                             }}
                           >
                             <i className="fas fa-check" style={{ fontSize: '9px' }} /> Latest Version
                           </span>
                         )}
                         {file.file_type === 'published_manuscript' ? (
-                          <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 8px', borderRadius: '4px', background: '#0B1B3A', color: '#D9A94A' }}>
-                            <i className="fas fa-file-pdf" style={{ marginRight: '4px' }} /> Official Published PDF
+                          <span
+                            style={{
+                              fontSize: '11px',
+                              fontWeight: 700,
+                              padding: '2px 8px',
+                              borderRadius: '4px',
+                              background: '#0B1B3A',
+                              color: '#D9A94A',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            <i className="fas fa-file-pdf" /> Official Published PDF
                           </span>
                         ) : file.file_type === 'main_manuscript' || file.file_type === 'manuscript' ? (
-                          <span style={{ fontSize: '11px', fontWeight: 600, padding: '2px 6px', borderRadius: '4px', background: '#F1F5F9', color: '#475569' }}>
+                          <span
+                            style={{
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              padding: '2px 6px',
+                              borderRadius: '4px',
+                              background: '#F1F5F9',
+                              color: '#475569',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
                             Main Manuscript
                           </span>
                         ) : (
-                          <span style={{ fontSize: '11px', fontWeight: 600, padding: '2px 6px', borderRadius: '4px', background: '#FEF3C7', color: '#92400E', textTransform: 'capitalize' }}>
+                          <span
+                            style={{
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              padding: '2px 6px',
+                              borderRadius: '4px',
+                              background: '#FEF3C7',
+                              color: '#92400E',
+                              textTransform: 'capitalize',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
                             {file.file_type ? file.file_type.replace(/_/g, ' ') : 'Supplementary File'}
                           </span>
                         )}
@@ -828,21 +874,21 @@ export default function ManuscriptDetail() {
                           fontWeight: 600,
                           fontSize: 'var(--text-sm)',
                           color: 'var(--color-ink-black)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          wordBreak: 'break-word',
+                          overflowWrap: 'anywhere',
+                          lineHeight: 1.4,
                         }}
                       >
                         {file.original_filename || file.file_type}
                       </div>
-                      <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                      <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: '4px', lineHeight: 1.4 }}>
                         {file.file_size_bytes ? `${(file.file_size_bytes / 1024 / 1024).toFixed(2)} MB` : '—'}
                         {file.uploaded_at && ` · Uploaded ${formatDate(file.uploaded_at)}`}
                       </div>
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', flex: '0 1 auto' }}>
                     <Button variant="secondary" size="sm" onClick={() => openFile(file.id, 'view_url')}>
                       <i className="fas fa-eye" style={{ marginRight: '6px' }} /> View
                     </Button>
@@ -873,7 +919,7 @@ export default function ManuscriptDetail() {
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <span style={{ fontWeight: 700, fontSize: 'var(--text-base)', color: 'var(--color-ink-navy)' }}>
                     Round {rev.round_number}
                   </span>
@@ -984,7 +1030,7 @@ export default function ManuscriptDetail() {
               </Button>
             )}
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '16px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))', gap: '16px' }}>
             {manuscript.reviews.map((review, idx) => {
               const scores = (typeof review.scores === 'object' && review.scores)
                 || (typeof review.score === 'object' && review.score)
