@@ -100,3 +100,16 @@ export function getDoiRegistrationStatus(manuscriptId) {
   return apiClient.get(`/editorial/manuscripts/${manuscriptId}/doi-status`)
 }
 
+// ─── Volume Books ─────────────────────────────────────────────────────────────
+
+export {
+  listVolumeBooks,
+  getVolumeBookDetails,
+  previewVolumeBook,
+  saveVolumeBookOrder,
+  generateVolumeBook,
+  publishVolumeBookVersion,
+  retryVolumeBookVersion,
+  getVolumeBookVersion,
+} from './volumeBookService'
+

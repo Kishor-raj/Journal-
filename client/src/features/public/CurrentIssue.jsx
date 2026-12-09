@@ -40,16 +40,21 @@ function collapseRepeatedText(value) {
 }
 
 /** Shape raw API manuscript into the format ArticleItem expects */
-function toArticle(m, idx) {
+function toArticle(m) {
   const authorsStr = (m.authors || [])
     .map(a => `${a.first_name ?? ''} ${a.last_name ?? ''}`.trim())
     .filter(Boolean)
     .join(', ')
 
-  // Build APA-style citation
-  const yearStr = m.updated_at ? new Date(m.updated_at).getFullYear() : JOURNAL_INFO.year
+  const volNum = m.volume || 1
+  const issNum = m.issue || 1
+  const yearStr = m.publication_year || (m.updated_at ? new Date(m.updated_at).getFullYear() : JOURNAL_INFO.year)
   const doiUrl = m.doi_url || (m.doi ? `https://doi.org/${m.doi}` : '')
-  const citation = `${authorsStr} (${yearStr}). ${m.title}. ${JOURNAL_INFO.shortName}, ${JOURNAL_INFO.volume.replace('Volume ', '')}(${JOURNAL_INFO.issue.replace('Issue ', '')}). ${m.submission_number || ''}.${doiUrl ? ` ${doiUrl}` : ''}`
+  const hasVolPagination = Number.isInteger(Number(m.volume_start_page)) && Number.isInteger(Number(m.volume_end_page))
+  const paginationLabel = m.volume_pagination_label || (hasVolPagination ? `Volume Pagination: ${m.volume_start_page}\u2013${m.volume_end_page}` : null)
+  const compactPages = hasVolPagination ? `pp. ${m.volume_start_page}\u2013${m.volume_end_page}` : null
+  const pageCiteSegment = hasVolPagination ? `, ${m.volume_start_page}\u2013${m.volume_end_page}` : ''
+  const citation = `${authorsStr} (${yearStr}). ${m.title}. ${JOURNAL_INFO.shortName}, ${volNum}(${issNum})${pageCiteSegment}.${m.submission_number ? ` ${m.submission_number}.` : ''}${doiUrl ? ` ${doiUrl}` : ''}`
 
   return {
     id: m.id,
@@ -59,7 +64,14 @@ function toArticle(m, idx) {
     affiliation: '',
     abstract: collapseRepeatedText(m.abstract),
     keywords: (m.keywords || []).join(', '),
-    pages: m.submission_number || `Article ${idx + 1}`,
+    submission_number: m.submission_number || null,
+    volume: volNum,
+    issue: issNum,
+    publication_year: Number(yearStr),
+    volume_start_page: hasVolPagination ? Number(m.volume_start_page) : null,
+    volume_end_page: hasVolPagination ? Number(m.volume_end_page) : null,
+    volume_pagination_label: paginationLabel,
+    compact_pages: compactPages,
     doi: m.doi || '',
     doi_url: doiUrl,
     status: 'Published',
@@ -168,8 +180,16 @@ function ArticleItem({ article, highlight, openAuthors }) {
         <div style={{ fontFamily: 'Jost, sans-serif', fontSize: '11px', letterSpacing: '0.16em', textTransform: 'uppercase', color: '#9A7B23' }}>
           {article.tag}
         </div>
-        <div style={{ fontFamily: 'Jost, sans-serif', fontSize: '11.5px', color: '#C4A24C', letterSpacing: '0.04em' }}>
-          {article.pages} · <span style={{ color: '#2B7A4B', fontWeight: 600 }}>{article.status}</span>
+        <div style={{ fontFamily: 'Jost, sans-serif', fontSize: '11.5px', color: '#9A7B23', letterSpacing: '0.04em', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          {article.volume_pagination_label ? (
+            <span title={article.volume_pagination_label} style={{ fontWeight: 600, color: '#0B1B3A' }}>
+              {article.volume_pagination_label}
+            </span>
+          ) : article.submission_number ? (
+            <span style={{ color: '#6B7288' }}>{article.submission_number}</span>
+          ) : null}
+          <span>·</span>
+          <span style={{ color: '#2B7A4B', fontWeight: 600 }}>{article.status}</span>
         </div>
       </div>
 
@@ -286,6 +306,19 @@ function ArticleItem({ article, highlight, openAuthors }) {
         <ActionButton onClick={handleAuthors} active={showAuthors}>
           {showAuthors ? 'Close Authors' : 'Authors'}
         </ActionButton>
+        {article.download_url && (
+          <>
+            <span style={{ color: '#E6E1D6' }}>|</span>
+            <a
+              href={article.download_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ color: '#0B1B3A', textDecoration: 'none', fontWeight: 600 }}
+            >
+              PDF ↓
+            </a>
+          </>
+        )}
       </div>
     </article>
   )
@@ -294,16 +327,47 @@ function ArticleItem({ article, highlight, openAuthors }) {
 /* ─── Page ──────────────────────────────────────────────────────────────── */
 export default function CurrentIssue() {
   const [articles, setArticles] = useState([])
+  const [volumeBook, setVolumeBook] = useState(null)
   const [loading, setLoading] = useState(true)
   const location = useLocation()
 
-  // Fetch real published articles
+  // Fetch real published articles and current released volume book
   useEffect(() => {
-    publicService.getCurrentIssueArticles()
-      .then(data => setArticles((data || []).map((m, i) => toArticle(m, i))))
-      .catch(() => setArticles([]))
+    Promise.all([
+      publicService.getCurrentIssueArticles(),
+      publicService.getVolumeBooks().catch(() => []),
+    ])
+      .then(([articlesData, booksData]) => {
+        const mapped = (articlesData || []).map(m => toArticle(m))
+        mapped.sort((a, b) => {
+          if (a.volume_start_page && b.volume_start_page && a.volume === b.volume && a.publication_year === b.publication_year) {
+            return a.volume_start_page - b.volume_start_page
+          }
+          return 0
+        })
+        setArticles(mapped)
+
+        const releasedBooks = Array.isArray(booksData) ? booksData.filter(b => b?.status === 'published' && b?.download_url) : []
+        if (mapped.length > 0) {
+          const latest = mapped[0]
+          const matchedBook = releasedBooks.find(
+            b => Number(b.publication_year) === Number(latest.publication_year) && Number(b.volume) === Number(latest.volume)
+          ) || null
+          setVolumeBook(matchedBook)
+        } else {
+          setVolumeBook(releasedBooks[0] || null)
+        }
+      })
+      .catch(() => {
+        setArticles([])
+        setVolumeBook(null)
+      })
       .finally(() => setLoading(false))
   }, [])
+
+  const activeVolumeLabel = articles[0]?.volume ? `Volume ${articles[0].volume}` : (volumeBook ? `Volume ${volumeBook.volume}` : JOURNAL_INFO.volume)
+  const activeIssueLabel = articles[0]?.issue ? `Issue ${articles[0].issue}` : JOURNAL_INFO.issue
+  const activeYearLabel = articles[0]?.publication_year ? String(articles[0].publication_year) : (volumeBook ? String(volumeBook.publication_year) : JOURNAL_INFO.year)
 
   // Determine which article to highlight from URL hash
   const highlightId = location.hash.startsWith('#article-')
@@ -339,7 +403,7 @@ export default function CurrentIssue() {
             Current Issue
           </h1>
           <p style={{ fontSize: 'clamp(15.5px, 1.6vw, 18px)', color: '#C3CBDC', margin: 0 }}>
-            {JOURNAL_INFO.volume} · {JOURNAL_INFO.issue} · {JOURNAL_INFO.year} ({JOURNAL_INFO.frequency}) — Open Access &amp; Peer-Reviewed
+            {activeVolumeLabel} · {activeIssueLabel} · {activeYearLabel} ({JOURNAL_INFO.frequency}) — Open Access &amp; Peer-Reviewed
           </p>
         </div>
       </div>
@@ -372,13 +436,69 @@ export default function CurrentIssue() {
             </div>
             <div style={{ fontSize: '14px', color: '#3A4157', display: 'grid', gap: '10px', lineHeight: 1.5 }}>
               <div><strong>Journal:</strong> {JOURNAL_INFO.shortName}</div>
-              <div><strong>Volume / Issue:</strong> {JOURNAL_INFO.volume}, {JOURNAL_INFO.issue}</div>
+              <div><strong>Volume / Issue:</strong> {activeVolumeLabel}, {activeIssueLabel}</div>
               <div><strong>Frequency:</strong> {JOURNAL_INFO.frequency}</div>
-              <div><strong>Publication Year:</strong> {JOURNAL_INFO.year}</div>
+              <div><strong>Publication Year:</strong> {activeYearLabel}</div>
               <div><strong>ISSN (Online):</strong> {JOURNAL_INFO.issnOnline}</div>
               <div><strong>ISSN (Print):</strong> {JOURNAL_INFO.issnPrint}</div>
               <div><strong>DOI Prefix:</strong> {JOURNAL_INFO.doiPrefix}</div>
             </div>
+            {volumeBook && volumeBook.status === 'published' && volumeBook.download_url && (
+              <div style={{ marginTop: '18px', paddingTop: '16px', borderTop: '1px solid #E6E1D6', display: 'grid', gap: '8px' }}>
+                <div style={{ fontFamily: 'Jost, sans-serif', fontSize: '11px', letterSpacing: '0.12em', textTransform: 'uppercase', color: '#9A7B23', fontWeight: 600 }}>
+                  Complete Volume PDF ({volumeBook.total_article_pages} Article Pages)
+                </div>
+                <a
+                  href={volumeBook.download_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '8px',
+                    background: '#0B1B3A',
+                    color: '#FFFFFF',
+                    fontFamily: 'Jost, sans-serif',
+                    fontSize: '12.5px',
+                    letterSpacing: '0.06em',
+                    textTransform: 'uppercase',
+                    fontWeight: 600,
+                    padding: '11px 16px',
+                    borderRadius: '2px',
+                    textDecoration: 'none',
+                  }}
+                >
+                  <i className="fa-solid fa-file-pdf" style={{ color: '#C4A24C' }} />
+                  Download Complete Volume
+                </a>
+                {volumeBook.view_url && (
+                  <a
+                    href={volumeBook.view_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '6px',
+                      border: '1px solid #0B1B3A',
+                      color: '#0B1B3A',
+                      fontFamily: 'Jost, sans-serif',
+                      fontSize: '12px',
+                      letterSpacing: '0.05em',
+                      textTransform: 'uppercase',
+                      fontWeight: 600,
+                      padding: '8px 14px',
+                      borderRadius: '2px',
+                      textDecoration: 'none',
+                    }}
+                  >
+                    View Complete Volume PDF
+                  </a>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Issue Highlights */}

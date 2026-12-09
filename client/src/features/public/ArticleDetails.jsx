@@ -229,7 +229,16 @@ export default function ArticleDetails() {
 
   // Citation string (APA 7th)
   const doiUrl = article?.doi_url || (article?.doi ? `https://doi.org/${article.doi}` : '')
-  const citationText = `${authorNamesStr} (${pubYear}). ${article?.title || 'Manuscript'}. International Journal of Intelligent Digital Computing Research, ${volumeLabel.replace('Volume ', '')}(${issueLabel.replace('Issue ', '')}), ${submissionCode}.${doiUrl ? ` ${doiUrl}` : ''}`
+  const hasVolumePagination =
+    Number.isInteger(Number(article?.volume_start_page)) &&
+    Number.isInteger(Number(article?.volume_end_page))
+  const volumePaginationLabel =
+    article?.volume_pagination_label ||
+    (hasVolumePagination ? `Volume Pagination: ${article.volume_start_page}\u2013${article.volume_end_page}` : null)
+  const volumePageRange = hasVolumePagination
+    ? `${article.volume_start_page}\u2013${article.volume_end_page}`
+    : null
+  const citationText = `${authorNamesStr} (${pubYear}). ${article?.title || 'Manuscript'}. International Journal of Intelligent Digital Computing Research, ${volumeLabel.replace('Volume ', '')}(${issueLabel.replace('Issue ', '')})${volumePageRange ? `, ${volumePageRange}` : ''}, ${submissionCode}.${doiUrl ? ` ${doiUrl}` : ''}`
 
   const handleCopyCitation = () => {
     navigator.clipboard?.writeText(citationText)
@@ -555,6 +564,27 @@ export default function ArticleDetails() {
                   {volumeLabel} · {issueLabel} ({pubYear})
                 </strong>
               </div>
+
+              {volumePaginationLabel && (
+                <div>
+                  <span
+                    style={{
+                      fontFamily: 'Jost, sans-serif',
+                      fontSize: '10.5px',
+                      letterSpacing: '0.14em',
+                      textTransform: 'uppercase',
+                      color: '#6B7288',
+                      display: 'block',
+                      marginBottom: '3px',
+                    }}
+                  >
+                    Volume Pagination
+                  </span>
+                  <strong style={{ color: '#0B1B3A', fontSize: '13.5px', fontFamily: 'Jost, sans-serif' }}>
+                    {volumePageRange}
+                  </strong>
+                </div>
+              )}
 
               {(article.doi || article.doi_url) && (
                 <div>
@@ -901,21 +931,42 @@ export default function ArticleDetails() {
                 )}
               </div>
 
-              <Link
-                to="/archives"
-                style={{
-                  fontFamily: 'Jost, sans-serif',
-                  fontSize: '13px',
-                  fontWeight: 600,
-                  color: '#0B1B3A',
-                  textDecoration: 'none',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                }}
-              >
-                ← Return to Archives
-              </Link>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+                {article?.volume_book?.status === 'published' && article?.volume_book?.download_url && (
+                  <a
+                    href={article.volume_book.download_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      fontFamily: 'Jost, sans-serif',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      color: '#9A7B23',
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <i className="fa-solid fa-book" /> Download Complete Volume
+                  </a>
+                )}
+                <Link
+                  to="/archives"
+                  style={{
+                    fontFamily: 'Jost, sans-serif',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    color: '#0B1B3A',
+                    textDecoration: 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  ← Return to Archives
+                </Link>
+              </div>
             </div>
           </article>
         )}

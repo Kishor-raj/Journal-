@@ -224,6 +224,31 @@ export async function deletePublishedDocument(manuscriptId, adminUserId, { ip } 
       })
     }
 
+    // Preserve historical volume book snapshots & PDFs while explicitly flagging deleted membership
+    // and removing any stale draft ordering entry for the deleted manuscript.
+    if (publication) {
+      await client.query(
+        `UPDATE journal_volume_book_articles
+         SET source_manuscript_deleted = true,
+             updated_at = now()
+         WHERE manuscript_id = $1 OR publication_id = $2`,
+        [manuscriptId, publication.id]
+      )
+    } else {
+      await client.query(
+        `UPDATE journal_volume_book_articles
+         SET source_manuscript_deleted = true,
+             updated_at = now()
+         WHERE manuscript_id = $1`,
+        [manuscriptId]
+      )
+    }
+
+    await client.query(
+      `DELETE FROM journal_volume_draft_orders WHERE manuscript_id = $1`,
+      [manuscriptId]
+    )
+
     // Remove RESTRICT-constrained Crossref jobs and publication record before deleting manuscript
     if (publication) {
       await client.query(
@@ -270,6 +295,28 @@ export async function deletePublishedDocument(manuscriptId, adminUserId, { ip } 
       `DELETE FROM manuscripts WHERE id = $1`,
       [manuscriptId]
     )
+
+    // Compact remaining article_order values in journal_volume_draft_orders so no gaps remain
+    if (publication?.publication_year && publication?.volume) {
+      await client.query(
+        `UPDATE journal_volume_draft_orders
+         SET article_order = article_order + 100000
+         WHERE publication_year = $1 AND volume = $2`,
+        [publication.publication_year, publication.volume]
+      )
+      await client.query(
+        `WITH ranked AS (
+           SELECT id, ROW_NUMBER() OVER (ORDER BY article_order ASC, created_at ASC) AS new_order
+           FROM journal_volume_draft_orders
+           WHERE publication_year = $1 AND volume = $2
+         )
+         UPDATE journal_volume_draft_orders o
+         SET article_order = ranked.new_order
+         FROM ranked
+         WHERE o.id = ranked.id`,
+        [publication.publication_year, publication.volume]
+      )
+    }
 
     deletedMeta = {
       manuscript_id: manuscript.id,

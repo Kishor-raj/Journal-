@@ -18,6 +18,7 @@ COPY server/package.json ./server/package.json
 RUN npm ci --workspace=server --omit=dev --ignore-scripts
 
 COPY server ./server
+COPY client/public/templates ./client/public/templates
 
 WORKDIR /app/server
 

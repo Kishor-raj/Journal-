@@ -69,7 +69,9 @@ export async function backfillPublishedManuscripts(options = {}) {
     console.log(`[PROCESSING] #${m.submission_number || m.id} (${m.title?.slice(0, 40) || 'Untitled'})...`)
 
     try {
-      const result = await generatePublishedManuscriptPdf(m.id)
+      const result = await generatePublishedManuscriptPdf(m.id, null, {
+        preserveWorkingPdfOnFailure: force,
+      })
       if (result.success) {
         console.log(`  ✓ Successfully generated branded PDF for #${m.submission_number}`)
         processed++

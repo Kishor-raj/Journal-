@@ -5,19 +5,27 @@ import { Router } from 'express'
 import rateLimit from 'express-rate-limit'
 import * as publicService from './public.service.js'
 import { getCertificateVerification, downloadPublicCertificatePdf } from '../publications/publication.service.js'
+import { listPublicVolumeBooks, getPublicVolumeBook } from '../publications/volume-book.service.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 const router = Router()
 
+function setPublicNoStore(res) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+  res.setHeader('Pragma', 'no-cache')
+}
+
 // GET /api/public/published  — all published articles
 router.get('/published', async (req, res) => {
+  setPublicNoStore(res)
   const articles = await publicService.getPublishedArticles()
   res.json(articles)
 })
 
 // GET /api/public/featured  — latest N published articles for the home page
 router.get('/featured', async (req, res) => {
+  setPublicNoStore(res)
   const limit = Math.min(parseInt(req.query.limit, 10) || 6, 20)
   const articles = await publicService.getFeaturedArticles(limit)
   res.json(articles)
@@ -25,12 +33,31 @@ router.get('/featured', async (req, res) => {
 
 // GET /api/public/current-issue  — alias for published (all articles in current issue)
 router.get('/current-issue', async (req, res) => {
+  setPublicNoStore(res)
   const articles = await publicService.getPublishedArticles()
   res.json(articles)
 })
 
+// GET /api/public/volume-books — current released volume books only
+router.get('/volume-books', async (_req, res) => {
+  setPublicNoStore(res)
+  const books = await listPublicVolumeBooks()
+  res.json(books)
+})
+
+// GET /api/public/volume-books/:year/:volume — single current released volume book
+router.get('/volume-books/:year/:volume', async (req, res) => {
+  setPublicNoStore(res)
+  const book = await getPublicVolumeBook(req.params.year, req.params.volume)
+  if (!book) {
+    return res.status(404).json({ error: 'Published volume book not found' })
+  }
+  res.json(book)
+})
+
 // GET /api/public/published/:id — single published article
 router.get('/published/:id', async (req, res) => {
+  setPublicNoStore(res)
   const article = await publicService.getPublishedArticleById(req.params.id)
   if (!article) {
     return res.status(404).json({ error: 'Published article not found' })
@@ -40,14 +67,15 @@ router.get('/published/:id', async (req, res) => {
 
 // GET /api/public/published/:id/authors — authors for one published article
 router.get('/published/:id/authors', async (req, res) => {
+  setPublicNoStore(res)
   const authors = await publicService.getPublishedArticleAuthors(req.params.id)
   res.json(authors)
 })
 
-// GET /api/public/published/:id/download — download original manuscript file
+// GET /api/public/published/:id/download — download authoritative published article PDF
 router.get('/published/:id/download', async (req, res) => {
-  const articles = await publicService.getPublishedArticles()
-  const found = articles.find(a => String(a.id) === String(req.params.id))
+  setPublicNoStore(res)
+  const found = await publicService.getPublishedArticleById(req.params.id)
   if (found && found.download_url) {
     return res.redirect(found.download_url)
   }
@@ -117,9 +145,9 @@ const templateDownloadLimiter = rateLimit({
   },
 })
 
-// Cloudinary template mappings (hosted on Cloudinary)
+// Cloudinary template fallback mappings (hosted on Cloudinary)
 const TEMPLATE_URLS = {
-  'manuscript-template': 'https://res.cloudinary.com/xcr4ymcm/raw/upload/fl_attachment/v1791648035/journal/author-templates/manuscript-template.docx',
+  'manuscript-template': 'https://res.cloudinary.com/xcr4ymcm/raw/upload/fl_attachment/v1796833567/journal/author-templates/manuscript-template.docx',
   'author-checklist': 'https://res.cloudinary.com/xcr4ymcm/raw/upload/fl_attachment/v1791648036/journal/author-templates/author-checklist.docx',
   'copyright-form': 'https://res.cloudinary.com/xcr4ymcm/raw/upload/fl_attachment/v1791648037/journal/author-templates/copyright-form.docx',
   'reference-style-guide': 'https://res.cloudinary.com/xcr4ymcm/raw/upload/fl_attachment/v1791648038/journal/author-templates/reference-style-guide.docx',
@@ -139,26 +167,38 @@ router.get('/templates/download', templateDownloadLimiter, (req, res) => {
     return res.status(400).json({ error: 'Invalid or missing template name' })
   }
 
-  // Cloudinary primary delivery
-  const url = TEMPLATE_URLS[name]
-  if (url) {
-    const downloadUrl = url.includes('/upload/') && !url.includes('fl_attachment')
-      ? url.replace('/upload/', '/upload/fl_attachment/')
-      : url
-    return res.redirect(downloadUrl)
-  }
-
-  // Local fallback if needed
+  // Prefer the repository template file on disk when present so updates to
+  // client/public/templates/* take effect immediately in both local dev and Docker builds.
   const localFileName = LOCAL_TEMPLATES[name]
   if (localFileName) {
     const possiblePaths = [
       path.resolve(__dirname, '../../../../client/public/templates', localFileName),
+      path.resolve(__dirname, '../../../../client/dist/templates', localFileName),
     ]
     for (const filePath of possiblePaths) {
       if (fs.existsSync(filePath)) {
-        return res.download(filePath, localFileName)
+        setPublicNoStore(res)
+        res.setHeader('Expires', '0')
+        return res.download(filePath, localFileName, {
+          cacheControl: false,
+          headers: {
+            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+            Pragma: 'no-cache',
+            Expires: '0',
+          },
+        })
       }
     }
+  }
+
+  // Cloudinary fallback when standalone backend runs without local template directory
+  const url = TEMPLATE_URLS[name]
+  if (url) {
+    setPublicNoStore(res)
+    const downloadUrl = url.includes('/upload/') && !url.includes('fl_attachment')
+      ? url.replace('/upload/', '/upload/fl_attachment/')
+      : url
+    return res.redirect(downloadUrl)
   }
 
   res.status(404).json({ error: 'Template file not found' })

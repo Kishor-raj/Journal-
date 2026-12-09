@@ -10,11 +10,14 @@ import {
   stampCrossrefLogoOnPage1,
 } from './published-manuscript.renderer.js'
 import { renderPublicationDocx, deriveCanonicalDoiUrl } from './publication-docx.renderer.js'
+import { formatVolumePaginationLabel } from './volume-pagination.utils.js'
 import {
   uploadPublishedManuscriptPdf,
   getPublishedManuscriptDownloadUrl,
   getPublishedManuscriptViewUrl,
 } from './published-manuscript.storage.js'
+import { destroyCloudinaryAsset } from '../manuscripts/files.service.js'
+import { fetchUrlBufferWithRetry, withCloudinaryRetry } from './volume-book.storage.js'
 
 async function writeWorkflowLog(client, { manuscriptId, eventName, status, payload, errorMessage }) {
   const query = `
@@ -94,16 +97,11 @@ async function fetchSourceBuffer(file) {
     throw new AppError('Failed to generate download URL for source manuscript file.', 500)
   }
 
-  try {
-    const res = await fetch(downloadUrl)
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} ${res.statusText}`)
-    }
-    const arrayBuf = await res.arrayBuffer()
-    return Buffer.from(arrayBuf)
-  } catch (err) {
-    throw new AppError(`Failed to fetch source document from storage: ${err.message}`, 502)
-  }
+  return fetchUrlBufferWithRetry(downloadUrl, {
+    label: `source document '${file.public_id}'`,
+    timeoutMs: 20000,
+    maxAttempts: 3,
+  })
 }
 
 /**
@@ -141,6 +139,36 @@ export async function loadManuscriptPublicationContext(manuscriptId) {
     issue: 1,
     publication_year: new Date().getFullYear(),
     document_status: 'pending',
+  }
+
+  // Load released volume-wide pagination range from the current published volume book, if any
+  const volPageRes = await pool
+    .query(
+      `SELECT jvba.start_page, jvba.end_page, jvba.volume_book_id
+       FROM journal_volume_book_articles jvba
+       JOIN journal_volume_books jvb ON jvb.id = jvba.volume_book_id
+       WHERE jvba.manuscript_id = $1
+         AND jvb.is_current = true
+         AND jvb.status = 'published'
+       LIMIT 1`,
+      [manuscriptId]
+    )
+    .catch(() => ({ rows: [] }))
+
+  const activeVolPage = volPageRes?.rows?.[0] || null
+  const syncedStart = activeVolPage?.start_page ?? publication.volume_start_page
+  const syncedEnd = activeVolPage?.end_page ?? publication.volume_end_page
+  const syncedBookId = activeVolPage?.volume_book_id ?? publication.volume_book_id
+  if (syncedStart && syncedEnd) {
+    publication.volume_start_page = Number(syncedStart)
+    publication.volume_end_page = Number(syncedEnd)
+    publication.volume_pagination_label = formatVolumePaginationLabel(syncedStart, syncedEnd)
+    publication.volume_book_id = syncedBookId || null
+  } else {
+    publication.volume_start_page = null
+    publication.volume_end_page = null
+    publication.volume_pagination_label = null
+    publication.volume_book_id = null
   }
 
   // Load authors with resolved orcid_id from manuscript_authors and users
@@ -273,6 +301,114 @@ export async function stampCrossrefLinkAnnotation(pdfBuffer, doiUrl = null, opti
 }
 
 /**
+ * Renders the branded published PDF buffer in memory without mutating database state
+ * or uploading to external storage. Used both by single-article generation and by
+ * volume-book version compilation so volume articles carry exact recalculated page ranges.
+ */
+export async function renderPublishedManuscriptPdfBuffer(manuscriptId, options = {}) {
+  const context = options.context || await loadManuscriptPublicationContext(manuscriptId)
+  const { manuscript, publication, certificateNumber, journal } = context
+
+  if (options.volumePagination && options.volumePagination.start_page && options.volumePagination.end_page) {
+    publication.volume_start_page = Number(options.volumePagination.start_page)
+    publication.volume_end_page = Number(options.volumePagination.end_page)
+    publication.volume_pagination_label = formatVolumePaginationLabel(
+      publication.volume_start_page,
+      publication.volume_end_page
+    )
+  } else if (options.volumePagination === null) {
+    publication.volume_start_page = null
+    publication.volume_end_page = null
+    publication.volume_pagination_label = null
+  }
+
+  let sourceBuffer = options.sourceBuffer || null
+  let format = (options.sourceExtension || '').toLowerCase()
+  let sourceFile = null
+  const sourceLoader = options.sourceLoader || fetchSourceBuffer
+
+  if (!sourceBuffer) {
+    sourceFile = await resolveManuscriptSourceFile(manuscriptId, manuscript.current_version_id)
+    if (!sourceFile) {
+      throw new AppError(
+        'No accessible author manuscript file (DOCX or PDF) found for publication.',
+        404
+      )
+    }
+
+    format = (sourceFile.format || '').toLowerCase()
+    if (!format && sourceFile.original_filename) {
+      const parts = sourceFile.original_filename.split('.')
+      format = parts.length > 1 ? parts.pop().toLowerCase() : ''
+    }
+
+    sourceBuffer = await sourceLoader(sourceFile)
+  }
+
+  if (!['docx', 'doc', 'pdf'].includes(format)) {
+    throw new AppError(
+      `Unsupported source file format '${format}'. Only DOCX and PDF manuscripts are supported for publication.`,
+      400
+    )
+  }
+
+  let finalPdfBuffer = null
+
+  if (format === 'docx' || format === 'doc') {
+    const formattedDocxBuffer = await renderPublicationDocx({
+      sourceDocxBuffer: sourceBuffer,
+      context: {
+        ...context,
+        authors: context.authors || [],
+        dates: context.dates || {},
+      },
+    })
+
+    finalPdfBuffer = await convertDocxToPdf(formattedDocxBuffer, { originalExtension: 'docx' })
+
+    finalPdfBuffer = await stampPublishedManuscriptHeadersAndOrcid({
+      pdfBuffer: finalPdfBuffer,
+      authors: context.authors || [],
+      journal,
+      manuscript,
+      publication,
+    })
+  } else if (format === 'pdf') {
+    finalPdfBuffer = await renderBrandedManuscriptPdf({
+      pdfBuffer: sourceBuffer,
+      journal,
+      manuscript,
+      publication,
+      certificateNumber,
+      authors: context.authors || [],
+    })
+  }
+
+  const rawDoi = publication.doi || manuscript.doi || ''
+  const { doiUrl } = deriveCanonicalDoiUrl(rawDoi, manuscript.submission_number, manuscript.id)
+  finalPdfBuffer = await stampCrossrefLinkAnnotation(finalPdfBuffer, doiUrl)
+
+  if (!Buffer.isBuffer(finalPdfBuffer) || finalPdfBuffer.length < 500) {
+    throw new AppError('Generated publication PDF document is empty or invalid.', 500)
+  }
+
+  const pdfMagic = finalPdfBuffer.slice(0, 5).toString('utf-8')
+  if (!pdfMagic.startsWith('%PDF')) {
+    throw new AppError('Invalid PDF format produced by document generator.', 500)
+  }
+
+  return {
+    pdfBuffer: finalPdfBuffer,
+    context,
+    manuscript,
+    publication,
+    certificateNumber,
+    journal,
+    sourceFile,
+  }
+}
+
+/**
  * Generates the official branded published PDF for an accepted manuscript.
  *
  * @param {string} manuscriptId
@@ -284,120 +420,80 @@ export async function stampCrossrefLinkAnnotation(pdfBuffer, doiUrl = null, opti
  */
 export async function generatePublishedManuscriptPdf(manuscriptId, editorId = null, options = {}) {
   const context = await loadManuscriptPublicationContext(manuscriptId)
-  const { manuscript, publication, certificateNumber, journal } = context
+  const { manuscript, publication, certificateNumber } = context
 
-  // Mark publication document status as processing
-  await pool.query(
-    `UPDATE publications
-     SET document_status = 'processing',
-         document_error = NULL
-     WHERE manuscript_id = $1`,
-    [manuscriptId]
+  if (options.volumePagination && options.volumePagination.start_page && options.volumePagination.end_page) {
+    publication.volume_start_page = Number(options.volumePagination.start_page)
+    publication.volume_end_page = Number(options.volumePagination.end_page)
+    publication.volume_pagination_label = formatVolumePaginationLabel(
+      publication.volume_start_page,
+      publication.volume_end_page
+    )
+  }
+
+  const preserveWorkingPdfOnFailure = Boolean(
+    options.preserveWorkingPdfOnFailure &&
+    publication.document_status === 'ready' &&
+    publication.document_file_id
   )
+
+  if (!preserveWorkingPdfOnFailure) {
+    // Mark publication document status as processing
+    await pool.query(
+      `UPDATE publications
+       SET document_status = 'processing',
+           document_error = NULL
+       WHERE manuscript_id = $1`,
+      [manuscriptId]
+    )
+  }
 
   await writeWorkflowLog(pool, {
     manuscriptId,
-    eventName: 'document_generation_started',
+    eventName: options.volumePagination
+      ? 'document_pagination_regeneration_started'
+      : 'document_generation_started',
     status: 'processing',
     payload: {
       submission_number: manuscript.submission_number,
       certificate_number: certificateNumber,
+      volume_start_page: publication.volume_start_page,
+      volume_end_page: publication.volume_end_page,
     },
   })
 
   try {
-    let sourceBuffer = options.sourceBuffer || null
-    let format = (options.sourceExtension || '').toLowerCase()
-    let sourceFile = null
+    const rendered = await renderPublishedManuscriptPdfBuffer(manuscriptId, {
+      ...options,
+      context,
+    })
+    const finalPdfBuffer = rendered.pdfBuffer
 
-    if (!sourceBuffer) {
-      sourceFile = await resolveManuscriptSourceFile(manuscriptId, manuscript.current_version_id)
-      if (!sourceFile) {
-        throw new AppError(
-          'No accessible author manuscript file (DOCX or PDF) found for publication.',
-          404
-        )
-      }
-
-      format = (sourceFile.format || '').toLowerCase()
-      if (!format && sourceFile.original_filename) {
-        const parts = sourceFile.original_filename.split('.')
-        format = parts.length > 1 ? parts.pop().toLowerCase() : ''
-      }
-
-      sourceBuffer = await fetchSourceBuffer(sourceFile)
-    }
-
-    if (!['docx', 'doc', 'pdf'].includes(format)) {
-      throw new AppError(
-        `Unsupported source file format '${format}'. Only DOCX and PDF manuscripts are supported for publication.`,
-        400
-      )
-    }
-
-    let finalPdfBuffer = null
-
-    if (format === 'docx' || format === 'doc') {
-      // Step 1: Generate journal-formatted DOCX from master template
-      const formattedDocxBuffer = await renderPublicationDocx({
-        sourceDocxBuffer: sourceBuffer,
-        context: {
-          ...context,
-          authors: context.authors || [],
-          dates: context.dates || {},
-        },
-      })
-
-      // Step 2: Convert formatted DOCX to PDF using LibreOffice
-      finalPdfBuffer = await convertDocxToPdf(formattedDocxBuffer, { originalExtension: 'docx' })
-
-      // Step 2.1: Stamp Page 2+ header rule with 2 authors per page and Page 1 author ORCID icons + links
-      finalPdfBuffer = await stampPublishedManuscriptHeadersAndOrcid({
-        pdfBuffer: finalPdfBuffer,
-        authors: context.authors || [],
-        journal,
-        manuscript,
-        publication,
-      })
-    } else if (format === 'pdf') {
-      // Fallback PDF path with journal branding overlay
-      finalPdfBuffer = await renderBrandedManuscriptPdf({
-        pdfBuffer: sourceBuffer,
-        journal,
-        manuscript,
-        publication,
-        certificateNumber,
-        authors: context.authors || [],
-      })
-    }
-
-    // Step 2.5: Stamp full-area Crossref clickable link annotation pointing to canonical DOI URL
-    const rawDoi = publication.doi || manuscript.doi || ''
-    const { doiUrl } = deriveCanonicalDoiUrl(rawDoi, manuscript.submission_number, manuscript.id)
-    finalPdfBuffer = await stampCrossrefLinkAnnotation(finalPdfBuffer, doiUrl)
-
-    // Validate generated PDF buffer
-    if (!Buffer.isBuffer(finalPdfBuffer) || finalPdfBuffer.length < 500) {
-      throw new AppError('Generated publication PDF document is empty or invalid.', 500)
-    }
-
-    const pdfMagic = finalPdfBuffer.slice(0, 5).toString('utf-8')
-    if (!pdfMagic.startsWith('%PDF')) {
-      throw new AppError('Invalid PDF format produced by document generator.', 500)
-    }
+    const uploader = options.uploader || uploadPublishedManuscriptPdf
+    const versionTag =
+      options.versionTag ||
+      (publication.volume_start_page && publication.volume_end_page
+        ? `p${publication.volume_start_page}-${publication.volume_end_page}-${Date.now()}`
+        : null)
 
     // Step 3: Upload branded PDF to Cloudinary
-    const uploadResult = await uploadPublishedManuscriptPdf({
-      pdfBuffer: finalPdfBuffer,
-      year: publication.publication_year || new Date().getFullYear(),
-      submissionNumber: manuscript.submission_number,
-    })
+    const uploadResult = await withCloudinaryRetry(
+      () =>
+        uploader({
+          pdfBuffer: finalPdfBuffer,
+          year: publication.publication_year || new Date().getFullYear(),
+          submissionNumber: manuscript.submission_number,
+          versionTag,
+        }),
+      { label: `Cloudinary individual PDF upload (${manuscript.submission_number || manuscriptId})`, maxAttempts: 2 }
+    )
 
     const finalFilename = `${manuscript.submission_number || 'manuscript'}-published.pdf`
 
     // Step 4: Persist in manuscript_files
     const client = await pool.connect()
     let savedFile = null
+    let supersededAssets = []
     try {
       await client.query('BEGIN')
 
@@ -427,6 +523,22 @@ export async function generatePublishedManuscriptPdf(manuscriptId, editorId = nu
         ]
       )
       savedFile = fileInsert.rows[0]
+
+      const oldFilesRes = await client.query(
+        `SELECT mf.public_id, mf.resource_type, mf.format, mf.mime_type
+         FROM manuscript_files mf
+         WHERE mf.manuscript_id = $1
+           AND mf.file_type = 'published_manuscript'
+           AND mf.id != $2
+           AND mf.public_id IS NOT NULL
+           AND mf.public_id != $3
+           AND NOT EXISTS (
+             SELECT 1 FROM journal_volume_book_articles jvba
+             WHERE jvba.source_public_id = mf.public_id
+           )`,
+        [manuscriptId, savedFile.id, savedFile.public_id]
+      )
+      supersededAssets = oldFilesRes.rows
 
       // Invalidate any other older published_manuscript records for this manuscript
       await client.query(
@@ -468,6 +580,10 @@ export async function generatePublishedManuscriptPdf(manuscriptId, editorId = nu
       client.release()
     }
 
+    if (supersededAssets.length > 0 && !options.uploader) {
+      await Promise.allSettled(supersededAssets.map((asset) => destroyCloudinaryAsset(asset)))
+    }
+
     return {
       success: true,
       document_status: 'ready',
@@ -480,19 +596,26 @@ export async function generatePublishedManuscriptPdf(manuscriptId, editorId = nu
   } catch (err) {
     const safeError = err.message || 'Unknown publication PDF generation failure'
 
-    await pool.query(
-      `UPDATE publications
-       SET document_status = 'failed',
-           document_error = $2
-       WHERE manuscript_id = $1`,
-      [manuscriptId, safeError]
-    )
+    if (!preserveWorkingPdfOnFailure) {
+      await pool.query(
+        `UPDATE publications
+         SET document_status = 'failed',
+             document_error = $2
+         WHERE manuscript_id = $1`,
+        [manuscriptId, safeError]
+      )
+    }
 
     await writeWorkflowLog(pool, {
       manuscriptId,
-      eventName: 'document_generation_failed',
+      eventName: options.volumePagination
+        ? 'document_pagination_regeneration_failed'
+        : 'document_generation_failed',
       status: 'failed',
-      payload: { error: safeError },
+      payload: {
+        error: safeError,
+        preserved_prior_pdf: preserveWorkingPdfOnFailure,
+      },
       errorMessage: safeError,
     })
 

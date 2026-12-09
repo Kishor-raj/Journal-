@@ -170,3 +170,16 @@ export function getPublishedDocuments(params = {}) {
 export function deletePublishedDocument(id) {
   return apiClient.delete(`/admin/published-documents/${id}`)
 }
+
+// ─── Volume Books ─────────────────────────────────────────────────────────────
+
+export {
+  listVolumeBooks,
+  getVolumeBookDetails,
+  previewVolumeBook,
+  saveVolumeBookOrder,
+  generateVolumeBook,
+  publishVolumeBookVersion,
+  retryVolumeBookVersion,
+  getVolumeBookVersion,
+} from './volumeBookService'
