@@ -3,8 +3,12 @@ node_modules
 .git
 .github
 docs
-client
+client/*
 !client/package.json
+!client/public
+client/public/*
+!client/public/templates
+!client/public/templates/**
 *.md
 .env
 .env.*
