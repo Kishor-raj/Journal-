@@ -1208,8 +1208,9 @@ export async function syncVolumeArticlePaginationPdfs(volumeBookId, userId, opti
   if (!options.forceAll) {
     const prevRes = await pool
       .query(
-        `SELECT jvba.manuscript_id, jvba.start_page, jvba.end_page, jvba.source_file_id,
-                jvba.source_public_id, p.document_status, p.document_file_id
+        `SELECT jvba.manuscript_id, jvba.publication_id, jvba.issue, jvba.start_page, jvba.end_page,
+                jvba.page_count, jvba.source_file_id, jvba.source_public_id,
+                p.document_status, p.document_file_id
          FROM journal_volume_book_articles jvba
          JOIN journal_volume_books jvb ON jvb.id = jvba.volume_book_id
          JOIN publications p ON p.manuscript_id = jvba.manuscript_id
@@ -1218,7 +1219,10 @@ export async function syncVolumeArticlePaginationPdfs(volumeBookId, userId, opti
            AND jvb.id != $3
            AND jvb.status IN ('published', 'superseded')
            AND jvba.individual_pdf_status = 'updated'
+           AND COALESCE(jvba.source_manuscript_deleted, false) = false
            AND jvba.manuscript_id IS NOT NULL
+           AND (jvba.publication_id IS NULL OR jvba.publication_id = p.id)
+           AND (jvba.issue IS NULL OR p.issue IS NULL OR jvba.issue = p.issue)
          ORDER BY jvb.version DESC`,
         [book.publication_year, book.volume, volumeBookId]
       )
@@ -1247,6 +1251,8 @@ export async function syncVolumeArticlePaginationPdfs(volumeBookId, userId, opti
       prevSync &&
       Number(prevSync.start_page) === Number(art.start_page) &&
       Number(prevSync.end_page) === Number(art.end_page) &&
+      (!prevSync.page_count || !art.page_count || Number(prevSync.page_count) === Number(art.page_count)) &&
+      (!prevSync.issue || !art.issue || Number(prevSync.issue) === Number(art.issue)) &&
       prevSync.document_status === 'ready' &&
       prevSync.document_file_id &&
       prevSync.source_file_id &&
@@ -1291,7 +1297,12 @@ export async function syncVolumeArticlePaginationPdfs(volumeBookId, userId, opti
       const res = await articlePdfRegenerator(art.manuscript_id, userId, {
         volumePagination: {
           start_page: art.start_page,
-          end_page: art.end_page,
+          end_page: Number(art.page_count) >= 1 ? Number(art.start_page) + Number(art.page_count) - 1 : art.end_page,
+          page_count: art.page_count,
+          volume_book_id: book.id,
+          publication_year: book.publication_year,
+          volume: book.volume,
+          issue: art.issue,
         },
         versionTag: `vol${book.volume}-v${book.version}-p${art.start_page}-${art.end_page}-${Date.now()}`,
         preserveWorkingPdfOnFailure: true,
@@ -1420,7 +1431,7 @@ export async function publishVolumeBookVersion(volumeBookId, userId, options = {
 
   // Idempotent retry if already current published and only individual PDFs need syncing
   if (targetMeta.status === 'published' && targetMeta.is_current) {
-    if (targetMeta.article_pdf_sync_status === 'completed') {
+    if (targetMeta.article_pdf_sync_status === 'completed' && !options.forceAll) {
       const details = await getVolumeBookDetails(targetMeta.publication_year, targetMeta.volume)
       return {
         volume_book: details.current_version,
@@ -1503,14 +1514,19 @@ export async function publishVolumeBookVersion(volumeBookId, userId, options = {
     await client.query(
       `UPDATE publications p
        SET volume_start_page = jvba.start_page,
-           volume_end_page = jvba.end_page,
+           volume_end_page = (jvba.start_page + jvba.page_count - 1),
            volume_book_id = $1
        FROM journal_volume_book_articles jvba
        JOIN manuscripts m ON m.id = jvba.manuscript_id
        WHERE jvba.volume_book_id = $1
-         AND (p.id = jvba.publication_id OR p.manuscript_id = jvba.manuscript_id)
+         AND COALESCE(jvba.source_manuscript_deleted, false) = false
+         AND (
+           (jvba.publication_id = p.id AND (jvba.manuscript_id IS NULL OR jvba.manuscript_id = p.manuscript_id))
+           OR (jvba.publication_id IS NULL AND jvba.manuscript_id = p.manuscript_id)
+         )
          AND p.publication_year = $2
          AND p.volume = $3
+         AND (jvba.issue IS NULL OR p.issue IS NULL OR jvba.issue = p.issue)
          AND m.current_status = 'published'`,
       [book.id, book.publication_year, book.volume]
     )
@@ -1528,7 +1544,12 @@ export async function publishVolumeBookVersion(volumeBookId, userId, options = {
            SELECT 1
            FROM journal_volume_book_articles jvba
            WHERE jvba.volume_book_id = $1
-             AND (jvba.publication_id = p.id OR jvba.manuscript_id = p.manuscript_id)
+             AND COALESCE(jvba.source_manuscript_deleted, false) = false
+             AND (
+               (jvba.publication_id = p.id AND (jvba.manuscript_id IS NULL OR jvba.manuscript_id = p.manuscript_id))
+               OR (jvba.publication_id IS NULL AND jvba.manuscript_id = p.manuscript_id)
+             )
+             AND (jvba.issue IS NULL OR p.issue IS NULL OR jvba.issue = p.issue)
          )`,
       [book.id, book.publication_year, book.volume]
     )

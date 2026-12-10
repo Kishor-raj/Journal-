@@ -892,7 +892,7 @@ export default function VolumeBooks() {
             </p>
             <ul style={{ margin: 0, paddingLeft: '18px', color: 'var(--color-ink-black)', lineHeight: 1.6 }}>
               <li>The combined Volume Book ({confirmModal.version.total_book_pages} total pages, {confirmModal.version.total_articles} articles) will become publicly downloadable on Current Issue and Archives.</li>
-              <li>Each included standalone article PDF will be regenerated to display its assigned <strong>Volume Pagination</strong> on page 1.</li>
+              <li>Each included standalone article PDF will be regenerated to display its assigned <strong>Page X of Y</strong> Volume Pagination at the bottom-right corner of every page.</li>
               <li>DOI allocation, Crossref deposits, and certificates will <strong>not</strong> be re-run or altered.</li>
             </ul>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px' }}>
