@@ -514,6 +514,30 @@ describe.skipIf(!RUN_PG_REGRESSION)(
       })
       expect(retriedRes.sync_summary.status).toBe('completed')
       expect(retriedRes.volume_book.article_pdf_sync_status).toBe('completed')
+
+      // Verify reprocessing without explicit volumePagination still syncs from latest published volume manifest
+      const reprocessedRes = await generatePublishedManuscriptPdf(p3.msId, adminUserId, {
+        sourceLoader: mockPdfLoader,
+        uploader: articleUploader,
+      })
+      expect(reprocessedRes.success).toBe(true)
+      expect(reprocessedRes.public_id).not.toBe(p3StandalonePublicIdV2)
+      expect(extractTextWithPdftotext(storedAssets.get(reprocessedRes.public_id), 1)).toContain('Page 3 of 4')
+      expect(extractTextWithPdftotext(storedAssets.get(reprocessedRes.public_id), 2)).toContain('Page 4 of 4')
+
+      const reprocessDownloadRedirect = await request(app).get(`/api/public/published/${p3.msId}/download`)
+      expect(reprocessDownloadRedirect.status).toBe(302)
+      expect(reprocessDownloadRedirect.headers.location).toContain(reprocessedRes.public_id)
+
+      // Verify issue mismatch does not invent or reuse stale Volume Pagination
+      await pool.query(`UPDATE publications SET issue = 2 WHERE manuscript_id = $1`, [p3.msId])
+      const mismatchedRes = await generatePublishedManuscriptPdf(p3.msId, adminUserId, {
+        sourceLoader: mockPdfLoader,
+        uploader: articleUploader,
+      })
+      expect(mismatchedRes.success).toBe(true)
+      expect(extractTextWithPdftotext(storedAssets.get(mismatchedRes.public_id), 1)).not.toMatch(/Page\s+\d+\s+of\s+\d+/)
+      await pool.query(`UPDATE publications SET issue = 1 WHERE manuscript_id = $1`, [p3.msId])
     }, 60000)
   }
 )

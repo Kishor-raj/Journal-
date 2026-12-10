@@ -719,6 +719,7 @@ export async function renderBrandedManuscriptPdf({
       pageIndex: i,
       volumeStartPage: publication.volume_start_page,
       volumeEndPage: publication.volume_end_page,
+      volumePageCount: publication.volume_page_count,
       fontBold,
       rightMargin: margin,
       y: 16,
@@ -743,10 +744,14 @@ export async function renderBrandedManuscriptPdf({
  */
 export function drawConditionalVolumePaginationFooter(
   page,
-  { pageIndex = 0, volumeStartPage, volumeEndPage, fontBold, rightMargin = 46.8, y = 20 } = {}
+  { pageIndex = 0, volumeStartPage, volumeEndPage, volumePageCount, fontBold, rightMargin = 46.8, y = 20 } = {}
 ) {
   const start = Number(volumeStartPage)
-  const end = Number(volumeEndPage)
+  const count = Number(volumePageCount)
+  const end =
+    Number.isInteger(count) && count >= 1 && Number.isInteger(start) && start >= 1
+      ? start + count - 1
+      : Number(volumeEndPage)
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || !fontBold) {
     return null
   }
@@ -801,8 +806,12 @@ export async function stampPublishedManuscriptHeadersAndOrcid({
     const { fontRegular, fontBold } = await loadEBGaramondFonts(doc)
     const journalShortName = journal.short_name || 'IJIDCR'
 
-    // 1. Page 1: Stamp author ORCID icon & interactive link
-    await stampAuthorOrcidOnPage1(doc, pages[0], authors, pdfBuffer, fontRegular)
+    // 1. Page 1: Stamp author ORCID icon & interactive link (isolated so ORCID errors never drop headers/footers)
+    try {
+      await stampAuthorOrcidOnPage1(doc, pages[0], authors, pdfBuffer, fontRegular)
+    } catch {
+      // Continue stamping running headers and Volume Pagination footer
+    }
 
     // 2. Pages 2 to n: Stamp header rule & 2 authors per page
     for (let i = 1; i < totalPages; i++) {
@@ -845,6 +854,7 @@ export async function stampPublishedManuscriptHeadersAndOrcid({
         pageIndex: i,
         volumeStartPage: publication?.volume_start_page,
         volumeEndPage: publication?.volume_end_page,
+        volumePageCount: publication?.volume_page_count,
         fontBold,
         rightMargin: 46.8,
         y: 20,

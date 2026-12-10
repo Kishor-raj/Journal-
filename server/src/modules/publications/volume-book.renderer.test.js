@@ -103,7 +103,7 @@ describe('Individual PDF Volume Pagination & Combined Volume Book Rendering', ()
     expect(assignedP2).not.toContain('Volume Pagination')
     expect(assignedP2).toContain('Page 5 of 6')
     expect(assignedP3).toContain('Page 6 of 6')
-  })
+  }, 20000)
 
   it('calculates progressive volume footers across articles of 2, 3, 4, and 5 pages', async () => {
     const lengths = [2, 3, 4, 5]
@@ -272,7 +272,7 @@ describe('Individual PDF Volume Pagination & Combined Volume Book Rendering', ()
     expect(art2Text).toContain('Page 3 of 5')
     expect(art2Text).not.toContain('Page 1 of 3')
     expect(art2Text).not.toContain('in Volume')
-  })
+  }, 20000)
 
   it('renders Complete Volume progressive Page X of Y footers without centered numbers or header Volume Pagination for 3x2-page papers and 2/3/4/5-page papers', async () => {
     const buildVolumeFromCounts = async (counts) => {

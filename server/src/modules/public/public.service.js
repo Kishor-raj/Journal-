@@ -99,8 +99,8 @@ export async function getPublishedArticles() {
       p.publication_year,
       p.published_month_from,
       p.published_month_to,
-      COALESCE(jvba.start_page, p.volume_start_page) AS volume_start_page,
-      COALESCE(jvba.end_page, p.volume_end_page) AS volume_end_page,
+      CASE WHEN jvb.id IS NOT NULL AND jvba.id IS NOT NULL THEN jvba.start_page ELSE NULL END AS volume_start_page,
+      CASE WHEN jvb.id IS NOT NULL AND jvba.id IS NOT NULL THEN (jvba.start_page + jvba.page_count - 1) ELSE NULL END AS volume_end_page,
       jvb.id AS vb_id,
       jvb.publication_year AS vb_publication_year,
       jvb.volume AS vb_volume,
@@ -164,10 +164,15 @@ export async function getPublishedArticles() {
       AND jvb.status = 'published'
     LEFT JOIN journal_volume_book_articles jvba
       ON jvba.volume_book_id = jvb.id
-      AND jvba.manuscript_id = m.id
+      AND COALESCE(jvba.source_manuscript_deleted, false) = false
+      AND (
+        (jvba.publication_id = p.id AND (jvba.manuscript_id IS NULL OR jvba.manuscript_id = m.id))
+        OR (jvba.publication_id IS NULL AND jvba.manuscript_id = m.id)
+      )
+      AND (jvba.issue IS NULL OR p.issue IS NULL OR jvba.issue = p.issue)
     WHERE m.current_status = 'published'
     GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url, p.document_file_id, p.volume_start_page, p.volume_end_page,
-             jvba.start_page, jvba.end_page, jvb.id, jvb.publication_year, jvb.volume, jvb.version, jvb.public_id, jvb.resource_type, jvb.total_articles, jvb.total_article_pages, jvb.front_matter_pages, jvb.total_book_pages, jvb.published_at
+             jvba.id, jvba.start_page, jvba.end_page, jvba.page_count, jvb.id, jvb.publication_year, jvb.volume, jvb.version, jvb.public_id, jvb.resource_type, jvb.total_articles, jvb.total_article_pages, jvb.front_matter_pages, jvb.total_book_pages, jvb.published_at
     ORDER BY COALESCE(p.published_at, m.updated_at) DESC
   `)
 
@@ -193,8 +198,8 @@ export async function getPublishedArticleById(id) {
       p.publication_year,
       p.published_month_from,
       p.published_month_to,
-      COALESCE(jvba.start_page, p.volume_start_page) AS volume_start_page,
-      COALESCE(jvba.end_page, p.volume_end_page) AS volume_end_page,
+      CASE WHEN jvb.id IS NOT NULL AND jvba.id IS NOT NULL THEN jvba.start_page ELSE NULL END AS volume_start_page,
+      CASE WHEN jvb.id IS NOT NULL AND jvba.id IS NOT NULL THEN (jvba.start_page + jvba.page_count - 1) ELSE NULL END AS volume_end_page,
       jvb.id AS vb_id,
       jvb.publication_year AS vb_publication_year,
       jvb.volume AS vb_volume,
@@ -258,10 +263,15 @@ export async function getPublishedArticleById(id) {
       AND jvb.status = 'published'
     LEFT JOIN journal_volume_book_articles jvba
       ON jvba.volume_book_id = jvb.id
-      AND jvba.manuscript_id = m.id
+      AND COALESCE(jvba.source_manuscript_deleted, false) = false
+      AND (
+        (jvba.publication_id = p.id AND (jvba.manuscript_id IS NULL OR jvba.manuscript_id = m.id))
+        OR (jvba.publication_id IS NULL AND jvba.manuscript_id = m.id)
+      )
+      AND (jvba.issue IS NULL OR p.issue IS NULL OR jvba.issue = p.issue)
     WHERE m.id = $1 AND m.current_status = 'published'
     GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url, p.document_file_id, p.volume_start_page, p.volume_end_page,
-             jvba.start_page, jvba.end_page, jvb.id, jvb.publication_year, jvb.volume, jvb.version, jvb.public_id, jvb.resource_type, jvb.total_articles, jvb.total_article_pages, jvb.front_matter_pages, jvb.total_book_pages, jvb.published_at
+             jvba.id, jvba.start_page, jvba.end_page, jvba.page_count, jvb.id, jvb.publication_year, jvb.volume, jvb.version, jvb.public_id, jvb.resource_type, jvb.total_articles, jvb.total_article_pages, jvb.front_matter_pages, jvb.total_book_pages, jvb.published_at
   `, [id])
 
   if (!rows.length) return null
@@ -287,8 +297,8 @@ export async function getFeaturedArticles(limit = 6) {
       p.publication_year,
       p.published_month_from,
       p.published_month_to,
-      COALESCE(jvba.start_page, p.volume_start_page) AS volume_start_page,
-      COALESCE(jvba.end_page, p.volume_end_page) AS volume_end_page,
+      CASE WHEN jvb.id IS NOT NULL AND jvba.id IS NOT NULL THEN jvba.start_page ELSE NULL END AS volume_start_page,
+      CASE WHEN jvb.id IS NOT NULL AND jvba.id IS NOT NULL THEN (jvba.start_page + jvba.page_count - 1) ELSE NULL END AS volume_end_page,
       CASE
         WHEN p.doi_status = 'registered' AND p.doi_environment = 'production' THEN p.doi
         ELSE NULL
@@ -341,9 +351,14 @@ export async function getFeaturedArticles(limit = 6) {
       AND jvb.status = 'published'
     LEFT JOIN journal_volume_book_articles jvba
       ON jvba.volume_book_id = jvb.id
-      AND jvba.manuscript_id = m.id
+      AND COALESCE(jvba.source_manuscript_deleted, false) = false
+      AND (
+        (jvba.publication_id = p.id AND (jvba.manuscript_id IS NULL OR jvba.manuscript_id = m.id))
+        OR (jvba.publication_id IS NULL AND jvba.manuscript_id = m.id)
+      )
+      AND (jvba.issue IS NULL OR p.issue IS NULL OR jvba.issue = p.issue)
     WHERE m.current_status = 'published'
-    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url, p.document_file_id, p.volume_start_page, p.volume_end_page, jvba.start_page, jvba.end_page
+    GROUP BY m.id, c.name, p.published_at, p.volume, p.issue, p.publication_year, p.published_month_from, p.published_month_to, p.doi, p.doi_status, p.doi_environment, p.article_url, p.document_file_id, p.volume_start_page, p.volume_end_page, jvb.id, jvba.id, jvba.start_page, jvba.end_page, jvba.page_count
     ORDER BY COALESCE(p.published_at, m.updated_at) DESC
     LIMIT $1
   `, [limit])

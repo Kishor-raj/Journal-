@@ -141,32 +141,70 @@ export async function loadManuscriptPublicationContext(manuscriptId) {
     document_status: 'pending',
   }
 
-  // Load released volume-wide pagination range from the current published volume book, if any
-  const volPageRes = await pool
-    .query(
-      `SELECT jvba.start_page, jvba.end_page, jvba.volume_book_id
-       FROM journal_volume_book_articles jvba
-       JOIN journal_volume_books jvb ON jvb.id = jvba.volume_book_id
-       WHERE jvba.manuscript_id = $1
-         AND jvb.is_current = true
-         AND jvb.status = 'published'
-       LIMIT 1`,
-      [manuscriptId]
-    )
-    .catch(() => ({ rows: [] }))
+  // Load released volume-wide pagination range from the current published volume book, if any.
+  // Verify manuscript is published, has a publications record, and matches the latest
+  // published volume book for its (publication_year, volume, issue) using stable DB IDs.
+  let activeVolPage = null
+  if (manuscript.current_status === 'published' && publication.id) {
+    const volPageRes = await pool
+      .query(
+        `SELECT jvba.start_page,
+                jvba.end_page,
+                jvba.page_count,
+                jvba.volume_book_id,
+                jvb.version AS volume_book_version
+         FROM journal_volume_book_articles jvba
+         JOIN journal_volume_books jvb ON jvb.id = jvba.volume_book_id
+         WHERE jvb.publication_year = $3
+           AND jvb.volume = $4
+           AND jvb.is_current = true
+           AND jvb.status = 'published'
+           AND COALESCE(jvba.source_manuscript_deleted, false) = false
+           AND (
+             (jvba.publication_id = $2::uuid AND ($1::uuid IS NULL OR jvba.manuscript_id IS NULL OR jvba.manuscript_id = $1::uuid))
+             OR (jvba.publication_id IS NULL AND jvba.manuscript_id = $1::uuid)
+           )
+           AND ($5::integer IS NULL OR jvba.issue IS NULL OR jvba.issue = $5::integer)
+         ORDER BY jvb.version DESC, jvb.published_at DESC NULLS LAST, jvba.article_order ASC
+         LIMIT 1`,
+        [
+          manuscriptId,
+          publication.id,
+          publication.publication_year,
+          publication.volume,
+          publication.issue ?? null,
+        ]
+      )
+      .catch(() => ({ rows: [] }))
 
-  const activeVolPage = volPageRes?.rows?.[0] || null
-  const syncedStart = activeVolPage?.start_page ?? publication.volume_start_page
-  const syncedEnd = activeVolPage?.end_page ?? publication.volume_end_page
-  const syncedBookId = activeVolPage?.volume_book_id ?? publication.volume_book_id
-  if (syncedStart && syncedEnd) {
-    publication.volume_start_page = Number(syncedStart)
-    publication.volume_end_page = Number(syncedEnd)
-    publication.volume_pagination_label = formatVolumePaginationLabel(syncedStart, syncedEnd)
-    publication.volume_book_id = syncedBookId || null
+    activeVolPage = volPageRes?.rows?.[0] || null
+  }
+
+  const startPage = activeVolPage ? Number(activeVolPage.start_page) : null
+  const manifestPageCount = activeVolPage ? Number(activeVolPage.page_count) : null
+  const computedEnd =
+    Number.isInteger(startPage) && startPage >= 1 && Number.isInteger(manifestPageCount) && manifestPageCount >= 1
+      ? startPage + manifestPageCount - 1
+      : (activeVolPage ? Number(activeVolPage.end_page) : null)
+
+  if (
+    Number.isInteger(startPage) &&
+    startPage >= 1 &&
+    Number.isInteger(computedEnd) &&
+    computedEnd >= startPage
+  ) {
+    publication.volume_start_page = startPage
+    publication.volume_end_page = computedEnd
+    publication.volume_page_count =
+      Number.isInteger(manifestPageCount) && manifestPageCount >= 1
+        ? manifestPageCount
+        : (computedEnd - startPage + 1)
+    publication.volume_pagination_label = formatVolumePaginationLabel(startPage, computedEnd)
+    publication.volume_book_id = activeVolPage.volume_book_id || null
   } else {
     publication.volume_start_page = null
     publication.volume_end_page = null
+    publication.volume_page_count = null
     publication.volume_pagination_label = null
     publication.volume_book_id = null
   }
@@ -300,6 +338,37 @@ export async function stampCrossrefLinkAnnotation(pdfBuffer, doiUrl = null, opti
   }
 }
 
+function applyVolumePaginationOverride(publication, volumePagination) {
+  if (volumePagination === null) {
+    publication.volume_start_page = null
+    publication.volume_end_page = null
+    publication.volume_page_count = null
+    publication.volume_pagination_label = null
+    publication.volume_book_id = null
+    return
+  }
+  if (!volumePagination || typeof volumePagination !== 'object') {
+    return
+  }
+
+  const start = Number(volumePagination.start_page)
+  const count = Number(volumePagination.page_count)
+  const end =
+    Number.isInteger(count) && count >= 1 && Number.isInteger(start) && start >= 1
+      ? start + count - 1
+      : Number(volumePagination.end_page)
+
+  if (Number.isInteger(start) && start >= 1 && Number.isInteger(end) && end >= start) {
+    publication.volume_start_page = start
+    publication.volume_end_page = end
+    publication.volume_page_count = Number.isInteger(count) && count >= 1 ? count : (end - start + 1)
+    publication.volume_pagination_label = formatVolumePaginationLabel(start, end)
+    if (volumePagination.volume_book_id !== undefined) {
+      publication.volume_book_id = volumePagination.volume_book_id || null
+    }
+  }
+}
+
 /**
  * Renders the branded published PDF buffer in memory without mutating database state
  * or uploading to external storage. Used both by single-article generation and by
@@ -309,17 +378,8 @@ export async function renderPublishedManuscriptPdfBuffer(manuscriptId, options =
   const context = options.context || await loadManuscriptPublicationContext(manuscriptId)
   const { manuscript, publication, certificateNumber, journal } = context
 
-  if (options.volumePagination && options.volumePagination.start_page && options.volumePagination.end_page) {
-    publication.volume_start_page = Number(options.volumePagination.start_page)
-    publication.volume_end_page = Number(options.volumePagination.end_page)
-    publication.volume_pagination_label = formatVolumePaginationLabel(
-      publication.volume_start_page,
-      publication.volume_end_page
-    )
-  } else if (options.volumePagination === null) {
-    publication.volume_start_page = null
-    publication.volume_end_page = null
-    publication.volume_pagination_label = null
+  if (options.volumePagination !== undefined) {
+    applyVolumePaginationOverride(publication, options.volumePagination)
   }
 
   let sourceBuffer = options.sourceBuffer || null
@@ -422,13 +482,8 @@ export async function generatePublishedManuscriptPdf(manuscriptId, editorId = nu
   const context = await loadManuscriptPublicationContext(manuscriptId)
   const { manuscript, publication, certificateNumber } = context
 
-  if (options.volumePagination && options.volumePagination.start_page && options.volumePagination.end_page) {
-    publication.volume_start_page = Number(options.volumePagination.start_page)
-    publication.volume_end_page = Number(options.volumePagination.end_page)
-    publication.volume_pagination_label = formatVolumePaginationLabel(
-      publication.volume_start_page,
-      publication.volume_end_page
-    )
+  if (options.volumePagination !== undefined) {
+    applyVolumePaginationOverride(publication, options.volumePagination)
   }
 
   const preserveWorkingPdfOnFailure = Boolean(
@@ -474,7 +529,7 @@ export async function generatePublishedManuscriptPdf(manuscriptId, editorId = nu
       options.versionTag ||
       (publication.volume_start_page && publication.volume_end_page
         ? `p${publication.volume_start_page}-${publication.volume_end_page}-${Date.now()}`
-        : null)
+        : (publication.document_file_id ? `v-${Date.now()}` : null))
 
     // Step 3: Upload branded PDF to Cloudinary
     const uploadResult = await withCloudinaryRetry(
@@ -549,16 +604,37 @@ export async function generatePublishedManuscriptPdf(manuscriptId, editorId = nu
         [manuscriptId, savedFile.id]
       )
 
-      // Update publications record
-      await client.query(
-        `UPDATE publications
-         SET document_status = 'ready',
-             document_file_id = $2,
-             document_error = NULL,
-             document_generated_at = now()
-         WHERE manuscript_id = $1`,
-        [manuscriptId, savedFile.id]
-      )
+      // Update publications record (keep synced volume pagination aligned with manifest)
+      if (options.volumePagination !== null) {
+        await client.query(
+          `UPDATE publications
+           SET document_status = 'ready',
+               document_file_id = $2,
+               document_error = NULL,
+               document_generated_at = now(),
+               volume_start_page = $3,
+               volume_end_page = $4,
+               volume_book_id = $5::uuid
+           WHERE manuscript_id = $1`,
+          [
+            manuscriptId,
+            savedFile.id,
+            publication.volume_start_page ?? null,
+            publication.volume_end_page ?? null,
+            publication.volume_book_id ?? null,
+          ]
+        )
+      } else {
+        await client.query(
+          `UPDATE publications
+           SET document_status = 'ready',
+               document_file_id = $2,
+               document_error = NULL,
+               document_generated_at = now()
+           WHERE manuscript_id = $1`,
+          [manuscriptId, savedFile.id]
+        )
+      }
 
       await writeWorkflowLog(client, {
         manuscriptId,
