@@ -1,10 +1,13 @@
+import { PDFDocument } from 'pdf-lib'
 import pool from '../../config/db.js'
 import { AppError } from '../../shared/errors/AppError.js'
 import { generateToken, buildAppUrl, buildServerUrl } from '../email/email.utils.js'
+import { EventKeys } from '../notification/notification.events.js'
 import { renderCertificatePdf, formatCertificateName } from './certificate.renderer.js'
 import { uploadCertificatePdf } from './certificate.storage.js'
 import { buildCertificateQrUrl } from './certificate.urls.js'
 import { sendPublicationCertificate } from '../notification/manuscript-notification.service.js'
+import { isCertificateGenerationEnabled } from './certificate-config.service.js'
 
 const DEFAULT_VOLUME = 1
 const DEFAULT_ISSUE = 1
@@ -288,6 +291,9 @@ export async function createPublicationRow(client, {
  * never corrupt the transaction.
  */
 export async function createCertificateRows(client, { manuscriptId, submissionNumber, publicationYear }) {
+  // Serialize certificate row creation per manuscript to prevent concurrent duplicate allocations
+  await client.query(`SELECT id FROM manuscripts WHERE id = $1 FOR UPDATE`, [manuscriptId])
+
   // Sync any authors with missing user_id or first/last name with users table
   await client.query(`
     UPDATE manuscript_authors ma
@@ -355,16 +361,43 @@ export async function createCertificateRows(client, { manuscriptId, submissionNu
       AND (SELECT COUNT(*) FROM manuscript_authors sub_ma WHERE sub_ma.manuscript_id = ma.manuscript_id) = 1
   `, [manuscriptId])
 
+  // Preserve any previously allocated certificate number for this manuscript across retries
+  const existingNumberRes = await client.query(
+    `SELECT certificate_number
+     FROM publication_certificates
+     WHERE manuscript_id = $1
+     ORDER BY created_at ASC
+     LIMIT 1`,
+    [manuscriptId]
+  )
+
   const validSubNumber = submissionNumber || `SUB-${String(manuscriptId).slice(0, 8).toUpperCase()}`
-  const certificateNumber = buildCertificateNumber(validSubNumber, publicationYear)
+  const certificateNumber =
+    existingNumberRes.rows[0]?.certificate_number ||
+    buildCertificateNumber(validSubNumber, publicationYear)
+
+  if (!existingNumberRes.rows[0]?.certificate_number) {
+    const collisionRes = await client.query(
+      `SELECT manuscript_id
+       FROM publication_certificates
+       WHERE certificate_number = $1
+         AND manuscript_id <> $2
+       LIMIT 1`,
+      [certificateNumber, manuscriptId]
+    )
+    if (collisionRes.rows.length > 0) {
+      throw new AppError(`Certificate number '${certificateNumber}' is already allocated to another manuscript.`, 409)
+    }
+  }
+
   const certificates = []
 
   for (const author of authors) {
     const token = generateToken('long')
     const result = await client.query(
       `INSERT INTO publication_certificates
-         (manuscript_id, author_id, certificate_number, verification_token, status)
-       VALUES ($1, $2, $3, $4, 'pending')
+         (manuscript_id, author_id, certificate_number, verification_token, status, pdf_status, email_status, workflow_status)
+       VALUES ($1, $2, $3, $4, 'pending', 'pending', 'pending', 'pending')
        ON CONFLICT (manuscript_id, author_id) DO NOTHING
        RETURNING *`,
       [manuscriptId, author.id, certificateNumber, token]
@@ -446,7 +479,32 @@ async function loadCertificateContextByToken(token) {
   return result.rows[0] || null
 }
 
+export async function validateCertificatePdfBuffer(pdfBuffer) {
+  if (!Buffer.isBuffer(pdfBuffer) || pdfBuffer.length < 500) {
+    throw new AppError('Generated certificate PDF buffer is empty or truncated.', 500)
+  }
+  const magic = pdfBuffer.subarray(0, 5).toString('utf-8')
+  if (!magic.startsWith('%PDF')) {
+    throw new AppError('Generated certificate output is not a valid PDF document.', 500)
+  }
+  const doc = await PDFDocument.load(pdfBuffer)
+  if (doc.getPageCount() < 1) {
+    throw new AppError('Generated certificate PDF contains zero pages.', 500)
+  }
+  return true
+}
+
+function computeBackoffDelayMinutes(attemptCount) {
+  const n = Math.max(1, Number(attemptCount) || 1)
+  return Math.min(30, 2 ** (n - 1))
+}
+
 async function generateAndStoreCertificate({ publication, manuscript, certificate }) {
+  // Reuse already valid generated PDF without creating a duplicate document
+  if (certificate.pdf_status === 'generated' && certificate.pdf_file_url && certificate.generated_at) {
+    return { certificate, reused: true }
+  }
+
   const authorName = resolveCertificateAuthorName(certificate)
 
   const context = {
@@ -466,7 +524,20 @@ async function generateAndStoreCertificate({ publication, manuscript, certificat
     issn: manuscript.issn_print || manuscript.issn_online || '',
   }
 
+  await pool.query(
+    `UPDATE publication_certificates
+     SET pdf_status = 'processing',
+         workflow_status = 'processing',
+         pdf_attempt_count = pdf_attempt_count + 1,
+         processing_started_at = COALESCE(processing_started_at, now()),
+         updated_at = now()
+     WHERE id = $1 AND status <> 'revoked'`,
+    [certificate.id]
+  )
+
   const pdfBuffer = await renderCertificatePdf(context)
+  await validateCertificatePdfBuffer(pdfBuffer)
+
   let publicId = null
   let secureUrl = null
 
@@ -487,9 +558,15 @@ async function generateAndStoreCertificate({ publication, manuscript, certificat
 
   const result = await pool.query(
     `UPDATE publication_certificates
-     SET status = 'active', pdf_file_url = $1, cloudinary_public_id = $2,
-         generated_at = now(), updated_at = now()
-     WHERE id = $3
+     SET status = 'active',
+         pdf_status = 'generated',
+         pdf_error = NULL,
+         last_error = NULL,
+         pdf_file_url = $1,
+         cloudinary_public_id = $2,
+         generated_at = COALESCE(generated_at, now()),
+         updated_at = now()
+     WHERE id = $3 AND status <> 'revoked'
      RETURNING *`,
     [secureUrl, publicId, certificate.id]
   )
@@ -505,13 +582,25 @@ async function generateAndStoreCertificate({ publication, manuscript, certificat
     },
   })
 
-  return result.rows[0]
+  return { certificate: result.rows[0] || certificate, reused: false }
 }
 
-async function markCertificateFailed(certificateId, manuscriptId, errorMessage) {
+async function markCertificateFailed(certificateId, manuscriptId, errorMessage, attemptCount = 1) {
+  const backoffMin = computeBackoffDelayMinutes(attemptCount)
   await pool.query(
-    `UPDATE publication_certificates SET status = 'failed', updated_at = now() WHERE id = $1`,
-    [certificateId]
+    `UPDATE publication_certificates
+     SET status = 'failed',
+         pdf_status = 'failed',
+         workflow_status = 'failed',
+         pdf_error = $2,
+         last_error = $2,
+         email_status = CASE WHEN email_status = 'sending' THEN 'pending' ELSE email_status END,
+         processing_started_at = NULL,
+         processing_owner = NULL,
+         next_attempt_at = now() + ($3 * interval '1 minute'),
+         updated_at = now()
+     WHERE id = $1 AND status <> 'revoked'`,
+    [certificateId, errorMessage, backoffMin]
   )
   await writeWorkflowLog(pool, {
     manuscriptId,
@@ -522,12 +611,353 @@ async function markCertificateFailed(certificateId, manuscriptId, errorMessage) 
   })
 }
 
+async function releaseClaimAsDeferred(certificateRow) {
+  await pool.query(
+    `UPDATE publication_certificates
+     SET workflow_status = CASE
+           WHEN pdf_status = 'generated' AND email_status = 'sent' THEN 'completed'
+           WHEN pdf_status = 'failed' OR email_status = 'failed' THEN 'failed'
+           ELSE 'pending'
+         END,
+         processing_started_at = NULL,
+         processing_owner = NULL,
+         updated_at = now()
+     WHERE id = $1 AND workflow_status = 'processing'`,
+    [certificateRow.id]
+  )
+}
+
+async function deliverCertificateEmailForRecord({ manuscript, certificate, triggerNotifications }) {
+  if (!triggerNotifications) {
+    if (certificate.email_status === 'sent') {
+      await pool.query(
+        `UPDATE publication_certificates
+         SET workflow_status = 'completed',
+             last_error = NULL,
+             processing_started_at = NULL,
+             processing_owner = NULL,
+             updated_at = now()
+         WHERE id = $1`,
+        [certificate.id]
+      )
+      return { email_status: 'sent', workflow_status: 'completed' }
+    }
+    await pool.query(
+      `UPDATE publication_certificates
+       SET workflow_status = 'pending',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1 AND status <> 'revoked'`,
+      [certificate.id]
+    )
+    return { email_status: certificate.email_status || 'pending', workflow_status: 'pending' }
+  }
+
+  if (certificate.email_status === 'sent') {
+    await pool.query(
+      `UPDATE publication_certificates
+       SET workflow_status = 'completed',
+           email_error = NULL,
+           last_error = NULL,
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id]
+    )
+    return { email_status: 'sent', workflow_status: 'completed', reused: true }
+  }
+
+  // Stop before sending email if admin turned OFF the toggle in the middle of processing
+  if (!(await isCertificateGenerationEnabled())) {
+    await pool.query(
+      `UPDATE publication_certificates
+       SET workflow_status = 'pending',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id]
+    )
+    return { email_status: 'pending', workflow_status: 'pending', skipped: true, reason: 'certificate_generation_disabled' }
+  }
+
+  // Check existing notification delivery log to avoid duplicate resends after ambiguous outcomes
+  const eventKey = EventKeys.publicationCertificate(manuscript.id, certificate.author_id)
+  const existingNotif = await pool.query(
+    `SELECT status, sent_at
+     FROM email_notifications
+     WHERE event_key = $1
+     LIMIT 1`,
+    [eventKey]
+  ).catch(() => ({ rows: [] }))
+
+  if (existingNotif.rows?.[0]?.status === 'sent') {
+    await pool.query(
+      `UPDATE publication_certificates
+       SET email_status = 'sent',
+           email_sent_at = COALESCE(email_sent_at, $2, now()),
+           email_error = NULL,
+           last_error = NULL,
+           workflow_status = 'completed',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id, existingNotif.rows[0].sent_at || null]
+    )
+    return { email_status: 'sent', workflow_status: 'completed', reused: true }
+  }
+
+  await pool.query(
+    `UPDATE publication_certificates
+     SET email_status = 'sending',
+         email_attempt_count = email_attempt_count + 1,
+         updated_at = now()
+     WHERE id = $1 AND status <> 'revoked'`,
+    [certificate.id]
+  )
+
+  const delivery = await sendPublicationCertificate(manuscript.id, certificate.author_id)
+
+  if (delivery?.success && !delivery?.skipped) {
+    await pool.query(
+      `UPDATE publication_certificates
+       SET email_status = 'sent',
+           email_sent_at = COALESCE(email_sent_at, now()),
+           email_error = NULL,
+           last_error = NULL,
+           workflow_status = 'completed',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id]
+    )
+    await writeWorkflowLog(pool, {
+      manuscriptId: manuscript.id,
+      eventName: 'certificate_email_sent',
+      status: 'success',
+      payload: {
+        certificate_id: certificate.id,
+        certificate_number: certificate.certificate_number,
+        provider_message_id: delivery.provider_message_id || null,
+      },
+    })
+    return { email_status: 'sent', workflow_status: 'completed' }
+  }
+
+  if (delivery?.reason === 'already_sent') {
+    await pool.query(
+      `UPDATE publication_certificates
+       SET email_status = 'sent',
+           email_sent_at = COALESCE(email_sent_at, now()),
+           email_error = NULL,
+           last_error = NULL,
+           workflow_status = 'completed',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id]
+    )
+    return { email_status: 'sent', workflow_status: 'completed', reused: true }
+  }
+
+  if (delivery?.reason === 'already_sending') {
+    await pool.query(
+      `UPDATE publication_certificates
+       SET email_status = 'sending',
+           workflow_status = 'processing',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id]
+    )
+    return { email_status: 'sending', workflow_status: 'processing', skipped: true }
+  }
+
+  if (delivery?.skipped && delivery?.reason === 'email_disabled') {
+    await pool.query(
+      `UPDATE publication_certificates
+       SET email_status = 'pending',
+           email_error = 'email_disabled',
+           workflow_status = 'pending',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           next_attempt_at = now() + interval '15 minutes',
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id]
+    )
+    return { email_status: 'pending', workflow_status: 'pending', skipped: true, reason: 'email_disabled' }
+  }
+
+  const emailErrMsg = delivery?.error || delivery?.reason || 'Email delivery failed'
+  const nextAttempts = (Number(certificate.email_attempt_count) || 0) + 1
+  const backoffMin = computeBackoffDelayMinutes(nextAttempts)
+  await pool.query(
+    `UPDATE publication_certificates
+     SET email_status = 'failed',
+         email_error = $2,
+         last_error = $2,
+         workflow_status = 'failed',
+         processing_started_at = NULL,
+         processing_owner = NULL,
+         next_attempt_at = now() + ($3 * interval '1 minute'),
+         updated_at = now()
+     WHERE id = $1`,
+    [certificate.id, emailErrMsg, backoffMin]
+  )
+  await writeWorkflowLog(pool, {
+    manuscriptId: manuscript.id,
+    eventName: 'certificate_email_failed',
+    status: 'failed',
+    payload: { certificate_id: certificate.id },
+    errorMessage: emailErrMsg,
+  })
+  return { email_status: 'failed', workflow_status: 'failed', error: emailErrMsg }
+}
+
+async function processLoadedCertificate({ publication, manuscript, certificate, triggerNotifications = true }) {
+  if (certificate.status === 'revoked') {
+    return { certificate_id: certificate.id, status: 'revoked', skipped: true }
+  }
+
+  if (!(await isCertificateGenerationEnabled())) {
+    await releaseClaimAsDeferred(certificate)
+    return {
+      certificate_id: certificate.id,
+      status: certificate.status,
+      pdf_status: certificate.pdf_status || 'pending',
+      email_status: certificate.email_status || 'pending',
+      workflow_status: 'pending',
+      skipped: true,
+      reason: 'certificate_generation_disabled',
+    }
+  }
+
+  let updatedCert = certificate
+  let pdfReused = false
+
+  try {
+    const genRes = await generateAndStoreCertificate({ publication, manuscript, certificate })
+    updatedCert = genRes.certificate
+    pdfReused = genRes.reused
+  } catch (err) {
+    await markCertificateFailed(certificate.id, manuscript.id, err.message, (Number(certificate.pdf_attempt_count) || 0) + 1)
+    return {
+      certificate_id: certificate.id,
+      status: 'failed',
+      pdf_status: 'failed',
+      email_status: certificate.email_status === 'sent' ? 'sent' : 'pending',
+      workflow_status: 'failed',
+      error: err.message,
+    }
+  }
+
+  let emailOutcome = {
+    email_status: updatedCert.email_status || 'pending',
+    workflow_status: updatedCert.email_status === 'sent' ? 'completed' : 'pending',
+  }
+
+  try {
+    emailOutcome = await deliverCertificateEmailForRecord({
+      manuscript,
+      certificate: updatedCert,
+      triggerNotifications,
+    })
+  } catch (err) {
+    console.error(`[PUBLICATION] Certificate notification failed for ${certificate.id}:`, err.message)
+    await pool.query(
+      `UPDATE publication_certificates
+       SET email_status = 'failed',
+           email_error = $2,
+           last_error = $2,
+           workflow_status = 'failed',
+           processing_started_at = NULL,
+           processing_owner = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [certificate.id, err.message]
+    )
+    emailOutcome = { email_status: 'failed', workflow_status: 'failed', error: err.message }
+  }
+
+  return {
+    certificate_id: certificate.id,
+    certificate_number: updatedCert.certificate_number,
+    status: updatedCert.status,
+    pdf_status: updatedCert.pdf_status || 'generated',
+    pdf_reused: pdfReused,
+    ...emailOutcome,
+  }
+}
+
+/**
+ * Processes a single certificate row by ID (used by the background pending worker).
+ */
+export async function processSingleCertificateRecord(certificateId, { triggerNotifications = true } = {}) {
+  const rowRes = await pool.query(
+    `SELECT pc.*,
+            m.id AS manuscript_id, m.title, m.submission_number, m.current_status, m.submitted_by,
+            ma.user_id, ma.first_name, ma.last_name, ma.email, ma.author_order,
+            COALESCE(u.display_name, sub.display_name) AS profile_display_name,
+            COALESCE(u.first_name, sub.first_name) AS profile_first_name,
+            COALESCE(u.last_name, sub.last_name) AS profile_last_name,
+            COALESCE(u.email, sub.email) AS profile_email,
+            sub.first_name AS submitter_first_name,
+            sub.last_name AS submitter_last_name,
+            sub.display_name AS submitter_display_name,
+            j.name AS journal_name, j.short_name AS journal_short_name,
+            j.publisher_name, j.issn_print, j.issn_online
+     FROM publication_certificates pc
+     JOIN manuscripts m ON m.id = pc.manuscript_id
+     JOIN manuscript_authors ma ON ma.id = pc.author_id
+     LEFT JOIN users u ON u.id = ma.user_id OR (ma.user_id IS NULL AND LOWER(TRIM(u.email)) = LOWER(TRIM(ma.email)))
+     LEFT JOIN users sub ON sub.id = m.submitted_by
+     LEFT JOIN journals j ON j.id = m.journal_id
+     WHERE pc.id = $1
+     LIMIT 1`,
+    [certificateId]
+  )
+
+  if (rowRes.rows.length === 0) {
+    return { certificate_id: certificateId, skipped: true, reason: 'not_found' }
+  }
+
+  const cert = rowRes.rows[0]
+  if (cert.current_status !== 'published') {
+    await releaseClaimAsDeferred(cert)
+    return { certificate_id: certificateId, skipped: true, reason: 'manuscript_not_published' }
+  }
+
+  const { publication, manuscript } = await loadPublicationContext(cert.manuscript_id)
+  return await processLoadedCertificate({
+    publication,
+    manuscript,
+    certificate: cert,
+    triggerNotifications,
+  })
+}
+
 /**
  * Generates, stores and finalizes ('active') certificate PDFs for a published
- * manuscript. Runs after the publish commit, so failures leave certificate
- * rows in a retryable 'failed' state instead of an inconsistent one.
+ * manuscript when Certificate Generation is enabled. Leaves rows in retryable
+ * pending/failed states cleanly when disabled or on failure.
  */
 export async function generateCertificatesForManuscript(manuscriptId, { triggerNotifications = true } = {}) {
+  if (!(await isCertificateGenerationEnabled())) {
+    return {
+      manuscript_id: manuscriptId,
+      skipped: true,
+      reason: 'certificate_generation_disabled',
+      results: [],
+    }
+  }
+
   const { publication, manuscript } = await loadPublicationContext(manuscriptId)
 
   // Sync any authors with missing user_id or first/last name with users table
@@ -583,6 +1013,8 @@ export async function generateCertificatesForManuscript(manuscriptId, { triggerN
 
   const certificateResult = await pool.query(
     `SELECT pc.id, pc.author_id, pc.certificate_number, pc.verification_token, pc.status,
+            pc.pdf_status, pc.email_status, pc.workflow_status, pc.pdf_file_url,
+            pc.cloudinary_public_id, pc.generated_at, pc.pdf_attempt_count, pc.email_attempt_count,
             ma.user_id, ma.first_name, ma.last_name, ma.email, ma.author_order,
             COALESCE(u.display_name, sub.display_name) AS profile_display_name,
             COALESCE(u.first_name, sub.first_name) AS profile_first_name,
@@ -596,27 +1028,26 @@ export async function generateCertificatesForManuscript(manuscriptId, { triggerN
      JOIN manuscripts m ON m.id = pc.manuscript_id
      LEFT JOIN users u ON u.id = ma.user_id OR (ma.user_id IS NULL AND LOWER(TRIM(u.email)) = LOWER(TRIM(ma.email)))
      LEFT JOIN users sub ON sub.id = m.submitted_by
-     WHERE pc.manuscript_id = $1 AND pc.status IN ('pending', 'failed')
+     WHERE pc.manuscript_id = $1
+       AND pc.status <> 'revoked'
+       AND (
+         pc.status IN ('pending', 'failed')
+         OR pc.pdf_status IN ('pending', 'failed')
+         OR (pc.pdf_status = 'generated' AND pc.email_status IN ('pending', 'failed'))
+       )
      ORDER BY ma.author_order ASC`,
     [manuscriptId]
   )
 
   const results = []
   for (const certificate of certificateResult.rows) {
-    try {
-      const updated = await generateAndStoreCertificate({ publication, manuscript, certificate })
-      results.push({ certificate_id: certificate.id, status: updated.status })
-      if (triggerNotifications && updated.status === 'active') {
-        try {
-          await sendPublicationCertificate(manuscriptId, certificate.author_id)
-        } catch (err) {
-          console.error(`[PUBLICATION] Certificate notification failed for ${certificate.id}:`, err.message)
-        }
-      }
-    } catch (err) {
-      await markCertificateFailed(certificate.id, manuscriptId, err.message)
-      results.push({ certificate_id: certificate.id, status: 'failed', error: err.message })
-    }
+    const outcome = await processLoadedCertificate({
+      publication,
+      manuscript,
+      certificate,
+      triggerNotifications,
+    })
+    results.push(outcome)
   }
 
   return { manuscript_id: manuscriptId, results }
@@ -741,7 +1172,8 @@ export async function getMyCertificate(manuscriptId, userId, user = {}) {
   // Fetch certificate for this user
   let result = await pool.query(
     `SELECT pc.id, pc.certificate_number, pc.verification_token, pc.pdf_file_url,
-            pc.cloudinary_public_id, pc.status, pc.generated_at, pc.revoked_at, pc.revocation_reason,
+            pc.cloudinary_public_id, pc.status, pc.pdf_status, pc.email_status, pc.workflow_status,
+            pc.email_sent_at, pc.generated_at, pc.revoked_at, pc.revocation_reason,
             m.title AS manuscript_title, m.submission_number,
             p.volume, p.issue, p.publication_year, p.publication_date, p.doi, p.article_url,
             ma.first_name, ma.last_name, ma.email,
@@ -776,7 +1208,8 @@ export async function getMyCertificate(manuscriptId, userId, user = {}) {
   if (result.rows.length === 0) {
     result = await pool.query(
       `SELECT pc.id, pc.certificate_number, pc.verification_token, pc.pdf_file_url,
-              pc.cloudinary_public_id, pc.status, pc.generated_at, pc.revoked_at, pc.revocation_reason,
+              pc.cloudinary_public_id, pc.status, pc.pdf_status, pc.email_status, pc.workflow_status,
+              pc.email_sent_at, pc.generated_at, pc.revoked_at, pc.revocation_reason,
               m.title AS manuscript_title, m.submission_number,
               p.volume, p.issue, p.publication_year, p.publication_date, p.doi, p.article_url,
               ma.first_name, ma.last_name, ma.email,
@@ -813,7 +1246,7 @@ export async function getMyCertificate(manuscriptId, userId, user = {}) {
 
   let row = result.rows[0]
 
-  if (row.status !== 'active') {
+  if (row.status !== 'active' && (await isCertificateGenerationEnabled())) {
     try {
       await generateCertificatesForManuscript(manuscriptId, { triggerNotifications: false })
       const refreshed = await pool.query(
@@ -822,9 +1255,13 @@ export async function getMyCertificate(manuscriptId, userId, user = {}) {
       )
       if (refreshed.rows[0]) {
         row.status = refreshed.rows[0].status
+        row.pdf_status = refreshed.rows[0].pdf_status
+        row.email_status = refreshed.rows[0].email_status
+        row.workflow_status = refreshed.rows[0].workflow_status
         row.pdf_file_url = refreshed.rows[0].pdf_file_url
         row.cloudinary_public_id = refreshed.rows[0].cloudinary_public_id
         row.generated_at = refreshed.rows[0].generated_at
+        row.email_sent_at = refreshed.rows[0].email_sent_at
       }
     } catch (err) {
       console.error('[PUBLICATION] Lazy certificate generation failed:', err.message)
@@ -840,6 +1277,10 @@ export async function getMyCertificate(manuscriptId, userId, user = {}) {
     certificate_number: row.certificate_number,
     verification_token: row.verification_token,
     status: row.status,
+    pdf_status: row.pdf_status || (isActive ? 'generated' : 'pending'),
+    email_status: row.email_status || 'pending',
+    workflow_status: row.workflow_status || (isActive ? 'completed' : 'pending'),
+    email_sent_at: row.email_sent_at || null,
     manuscript_title: row.manuscript_title,
     submission_number: row.submission_number,
     volume: row.volume,
@@ -1024,6 +1465,8 @@ export async function getCertificateVerification(token) {
 export async function getCertificatesForManuscript(manuscriptId) {
   const result = await pool.query(
     `SELECT pc.id, pc.certificate_number, pc.verification_token, pc.status,
+            pc.pdf_status, pc.email_status, pc.workflow_status,
+            pc.pdf_error, pc.email_error, pc.last_error, pc.email_sent_at,
             pc.generated_at, pc.revoked_at, pc.revocation_reason, pc.pdf_file_url,
             ma.first_name, ma.last_name, ma.email, ma.user_id,
             COALESCE(u.display_name, sub.display_name) AS profile_display_name,

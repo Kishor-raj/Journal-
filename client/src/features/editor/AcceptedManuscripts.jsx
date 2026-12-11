@@ -427,6 +427,7 @@ export default function AcceptedManuscripts() {
     return { volume: '', issue: '', published_month_from: currentMonth, published_month_to: currentMonth }
   })
   const [crossrefEnabledForPublish, setCrossrefEnabledForPublish] = useState(true)
+  const [certEnabledForPublish, setCertEnabledForPublish] = useState(true)
   const [successMessage, setSuccessMessage] = useState('')
   const [filter, setFilter] = useState('all') // 'all' | 'accepted' | 'published'
 
@@ -498,6 +499,7 @@ export default function AcceptedManuscripts() {
         published_month_to: currentMonth,
       })
       setCrossrefEnabledForPublish(meta.automated_crossref_enabled !== false)
+      setCertEnabledForPublish(meta.certificate_generation_enabled !== false)
     } catch {
       setPublishForm({
         volume: '1',
@@ -506,6 +508,7 @@ export default function AcceptedManuscripts() {
         published_month_to: currentMonth,
       })
       setCrossrefEnabledForPublish(true)
+      setCertEnabledForPublish(true)
     }
     setPublishTarget(id)
   }
@@ -525,7 +528,9 @@ export default function AcceptedManuscripts() {
         : ''
       const certNote =
         result?.certificates_created > 0
-          ? ` Certificate(s) prepared: ${result.certificates_created} (${result.certificates_generated ?? 0} generated).`
+          ? result?.certificates_deferred > 0
+            ? ` Certificate number(s) allocated for ${result.certificates_created} recipient(s); PDF generation and emails are paused until Certificate Generation is turned ON.`
+            : ` Certificate(s) prepared: ${result.certificates_created} (${result.certificates_generated ?? 0} generated).`
           : ''
       const docNote =
         result?.document_status === 'ready'
@@ -751,6 +756,22 @@ export default function AcceptedManuscripts() {
                 </>
               )}
             </div>
+
+            {!certEnabledForPublish && (
+              <div style={{
+                background: '#FEF3C7',
+                border: '1px solid #FDE68A',
+                borderRadius: 'var(--radius-sm)',
+                padding: '10px 12px',
+                fontSize: 'var(--text-xs)',
+                color: '#78350F',
+                marginBottom: '12px',
+                lineHeight: 1.5,
+              }}>
+                <i className="fas fa-certificate" style={{ color: '#B45309', marginRight: '6px' }} />
+                <strong>Certificate Generation is OFF:</strong> Certificate numbers will still be allocated and reserved, while PDF generation and author notification emails will wait automatically until turned ON.
+              </div>
+            )}
 
             <p style={{ color: 'var(--color-text-muted)', fontSize: 'var(--text-xs)', margin: '0 0 18px', lineHeight: 1.5 }}>
               Publishing creates the official record of publication and a Certificate of Publication

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import PageHeader from '../../shared/components/PageHeader'
 import Button from '../../shared/components/Button'
 import CrossrefSettingsCard from './CrossrefSettingsCard'
+import CertificateSettingsCard from './CertificateSettingsCard'
 import {
   getAdminCategories,
   createCategory,
@@ -679,7 +680,7 @@ function ArticleTypesTab() {
 const TABS = [
   { key: 'categories', label: '📂 Subject Categories' },
   { key: 'article-types', label: '📄 Article Types' },
-  { key: 'crossref', label: '🔗 Automated Crossref' },
+  { key: 'crossref', label: '🔗 Crossref & Certificates' },
 ]
 
 export default function JournalSettings() {
@@ -706,7 +707,12 @@ export default function JournalSettings() {
 
       {activeTab === 'categories' && <CategoriesTab />}
       {activeTab === 'article-types' && <ArticleTypesTab />}
-      {activeTab === 'crossref' && <CrossrefSettingsCard />}
+      {activeTab === 'crossref' && (
+        <div style={{ display: 'grid', gap: '20px' }}>
+          <CrossrefSettingsCard />
+          <CertificateSettingsCard />
+        </div>
+      )}
     </div>
   )
 }

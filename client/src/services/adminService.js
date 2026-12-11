@@ -154,6 +154,16 @@ export function updateCrossrefSettings(data) {
   return apiClient.patch('/admin/crossref-settings', data)
 }
 
+// ─── Certificate Generation Settings ─────────────────────────────────────────
+
+export function getCertificateSettings() {
+  return apiClient.get('/admin/certificate-settings')
+}
+
+export function updateCertificateSettings(data) {
+  return apiClient.patch('/admin/certificate-settings', data)
+}
+
 // ─── Published Documents ─────────────────────────────────────────────────────
 
 export function getPublishedDocuments(params = {}) {

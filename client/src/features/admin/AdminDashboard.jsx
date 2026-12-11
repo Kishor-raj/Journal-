@@ -5,6 +5,7 @@ import Button from '../../shared/components/Button'
 import PageHeader from '../../shared/components/PageHeader'
 import StatCard from '../../shared/components/StatCard'
 import CrossrefSettingsCard from './CrossrefSettingsCard'
+import CertificateSettingsCard from './CertificateSettingsCard'
 
 const styles = {
   page: {
@@ -95,7 +96,8 @@ export default function AdminDashboard() {
         <StatCard label="Deleted Users" value={loading ? '—' : stats.totalDeleted} accent="red" />
       </div>
 
-      <CrossrefSettingsCard style={{ marginBottom: '28px' }} />
+      <CrossrefSettingsCard style={{ marginBottom: '20px' }} />
+      <CertificateSettingsCard style={{ marginBottom: '28px' }} />
 
       <div style={styles.cardsGrid}>
         <div style={styles.actionCard}>

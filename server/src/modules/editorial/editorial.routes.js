@@ -5,6 +5,7 @@ import { authenticate } from '../../middleware/authenticate.js'
 import { requireRole } from '../../middleware/authorize.js'
 import * as editorialService from './editorial.service.js'
 import { isAutomatedCrossrefEnabled } from '../publications/crossref-config.service.js'
+import { isCertificateGenerationEnabled } from '../publications/certificate-config.service.js'
 
 const router = Router()
 
@@ -135,10 +136,14 @@ router.get('/latest-publication-meta', authenticate, requireRole('editor'), asyn
     ORDER BY published_at DESC
     LIMIT 1
   `)
-  const automated_crossref_enabled = await isAutomatedCrossrefEnabled()
+  const [automated_crossref_enabled, certificate_generation_enabled] = await Promise.all([
+    isAutomatedCrossrefEnabled(),
+    isCertificateGenerationEnabled(),
+  ])
   res.json({
     ...(rows[0] || { volume: 1, issue: 1, publication_year: new Date().getFullYear(), published_month_from: null, published_month_to: null }),
     automated_crossref_enabled,
+    certificate_generation_enabled,
   })
 })
 

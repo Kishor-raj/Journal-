@@ -19,6 +19,7 @@ import {
 } from '../publications/doi.service.js'
 import { retryCrossrefDeposit } from '../publications/crossref.worker.js'
 import { isAutomatedCrossrefEnabled } from '../publications/crossref-config.service.js'
+import { isCertificateGenerationEnabled } from '../publications/certificate-config.service.js'
 import {
   generatePublishedManuscriptPdf,
   reprocessPublishedManuscript,
@@ -1578,11 +1579,29 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
     await client.query('COMMIT')
 
     let certificates_generated = 0
-    try {
-      const generation = await generateCertificatesForManuscript(manuscriptId)
-      certificates_generated = generation.results.filter((r) => r.status === 'active').length
-    } catch (err) {
-      console.error(`[EDITORIAL] Certificate generation post-publish failed for manuscript ${manuscriptId}:`, err.message)
+    let certificates_deferred = 0
+    const certGenEnabled = await isCertificateGenerationEnabled()
+
+    if (certGenEnabled) {
+      try {
+        const generation = await generateCertificatesForManuscript(manuscriptId)
+        certificates_generated = generation.results.filter((r) => r.status === 'active').length
+      } catch (err) {
+        console.error(`[EDITORIAL] Certificate generation post-publish failed for manuscript ${manuscriptId}:`, err.message)
+      }
+    } else {
+      certificates_deferred = certificates.length
+      await pool.query(
+        `INSERT INTO workflow_logs (workflow_name, manuscript_id, event_name, source, status, payload)
+         VALUES ('certificate_generation', $1, 'certificate_generation_deferred', 'publish', 'pending', $2)`,
+        [
+          manuscriptId,
+          JSON.stringify({
+            certificate_generation_enabled: false,
+            certificates_deferred,
+          }),
+        ]
+      ).catch(() => {})
     }
 
     let document_generation = { success: false, document_status: 'pending' }
@@ -1609,9 +1628,11 @@ export async function publishManuscript(manuscriptId, editorId, publicationData 
       doi_status: doiAlloc.doiStatus,
       doi_environment: doiAlloc.doiEnvironment,
       automated_crossref_enabled: crossrefEnabled,
+      certificate_generation_enabled: certGenEnabled,
       article_url: doiAlloc.articleUrl,
       certificates_created: certificates.length,
       certificates_generated,
+      certificates_deferred,
       document_status: document_generation.document_status || (document_generation.success ? 'ready' : 'failed'),
       document_file_id: document_generation.file_id || null,
       document_error: document_generation.error || null,

@@ -50,6 +50,10 @@ async function start() {
         enabled: true,
         pollIntervalMs: parseInt(process.env.CROSSREF_WORKER_INTERVAL_MS, 10) || 60 * 1000,
       },
+      certificateWorker: {
+        enabled: true,
+        pollIntervalMs: parseInt(process.env.CERTIFICATE_WORKER_INTERVAL_MS, 10) || 30 * 1000,
+      },
     })
     if (jobs) process.on('SIGTERM', () => jobs.stop())
   } else {
