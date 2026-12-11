@@ -8,6 +8,10 @@ import {
   setAutomatedCrossrefEnabled,
 } from '../publications/crossref-config.service.js'
 import {
+  getCertificateGenerationSettings,
+  setCertificateGenerationEnabled,
+} from '../publications/certificate-config.service.js'
+import {
   listPublishedDocuments,
   deletePublishedDocument,
 } from './admin.publications.service.js'
@@ -412,6 +416,27 @@ router.patch('/crossref-settings', authenticate, requireRole('admin'), async (re
   }
 
   const updated = await setAutomatedCrossrefEnabled(automated_crossref_enabled, req.user.uid, {
+    ip: req.ip,
+    userAgent: req.get('user-agent'),
+  })
+
+  res.json(updated)
+})
+
+// ─── Certificate Generation Settings ─────────────────────────────────────────
+
+router.get('/certificate-settings', authenticate, requireRole('admin'), async (_req, res) => {
+  const settings = await getCertificateGenerationSettings()
+  res.json(settings)
+})
+
+router.patch('/certificate-settings', authenticate, requireRole('admin'), async (req, res) => {
+  const { certificate_generation_enabled } = req.body || {}
+  if (typeof certificate_generation_enabled !== 'boolean') {
+    return res.status(400).json({ error: 'certificate_generation_enabled must be a boolean (true or false)' })
+  }
+
+  const updated = await setCertificateGenerationEnabled(certificate_generation_enabled, req.user.uid, {
     ip: req.ip,
     userAgent: req.get('user-agent'),
   })
